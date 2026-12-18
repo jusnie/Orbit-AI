@@ -1,0 +1,13 @@
+{
+  "name": "orbit-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OpenAI-compatible API gateway for OrbitAi — gives Codex and any other client your model list behind sk-orbit- keys",
+  "scripts": {
+    "start": "node server.js",
+    "keys": "node keys.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
