@@ -4,9 +4,15 @@
  * both standalone (server.js) and as a Vercel serverless function (api/[...slug].js).
  *
  * Routes (an optional leading /api prefix is stripped for Vercel):
- *   GET  /v1/models
- *   POST /v1/chat/completions
+ *   GET  /v1/models              -> OpenAI-format model list
+ *   POST /v1/chat/completions    -> authenticated passthrough (SSE streaming)
+ *   POST /v1/keys                -> mint a new sk-orbit-... key (x-admin-token required)
  *   GET  /health
+ *
+ * Keys come in two flavours, both accepted on every request:
+ *   - env/file keys: raw secrets listed in API_KEYS / keys.json (hashed at rest)
+ *   - signed keys:   sk-orbit-<payload>.<hmac> — stateless, no storage needed,
+ *                    verified with KEY_SIGNING_SECRET, expire after 30 days
  */
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -18,7 +24,10 @@ const PROVIDER_BASE_URL = String(
 const PROVIDER_API_KEY = process.env.PROVIDER_API_KEY || '';
 const KEYS_FILE = process.env.KEYS_FILE || path.join(__dirname, 'keys.json');
 const DEFAULT_RPM = Math.max(1, Number(process.env.RATE_LIMIT_RPM || 30));
+const KEY_SIGNING_SECRET = process.env.KEY_SIGNING_SECRET || '';
+const KEY_ADMIN_TOKEN = process.env.KEY_ADMIN_TOKEN || '';
 const BODY_LIMIT = 2_000_000; // 2 MB
+const KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000; // signed keys live 30 days
 
 let catalog;
 try {
@@ -48,8 +57,15 @@ function sha256(s) {
   return crypto.createHash('sha256').update(s).digest('hex');
 }
 
-// keys.json (file-based, used when self-hosting) + API_KEYS env (used on
-// serverless hosts where the filesystem is read-only). Only hashes are kept.
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64url');
+}
+
+function hmac(data) {
+  return crypto.createHmac('sha256', KEY_SIGNING_SECRET || 'missing-secret').update(data).digest();
+}
+
+// keys.json (file-based, self-hosting) + API_KEYS env (serverless) — hashed store.
 function loadKeys() {
   let store = {};
   try {
@@ -67,6 +83,35 @@ function loadKeys() {
   return store;
 }
 
+/** Verify a stateless signed key: sk-orbit-<b64url payload>.<b64url hmac> */
+function verifySignedKey(raw) {
+  if (!KEY_SIGNING_SECRET) return { error: 'server has no KEY_SIGNING_SECRET' };
+  const m = /^sk-orbit-([A-Za-z0-9_-]{10,})\.([A-Za-z0-9_-]{10,})$/.exec(raw);
+  if (!m) return null; // not a signed key — maybe an env key
+  const [, payloadB64, sigB64] = m;
+  const expect = b64url(hmac(payloadB64)); // same base64url form as at mint time
+  const a = Buffer.from(sigB64);
+  const b = Buffer.from(expect);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return { error: 'bad signature' };
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return { error: 'bad payload' };
+  }
+  if (payload.v !== 1) return { error: 'unsupported key version' };
+  if (payload.exp && Date.now() > payload.exp) return { error: 'key expired' };
+  return { payload };
+}
+
+function mintKey() {
+  const now = Date.now();
+  const payload = { v: 1, iat: now, exp: now + KEY_TTL_MS, id: crypto.randomBytes(4).toString('hex') };
+  const p = b64url(JSON.stringify(payload));
+  const sig = b64url(hmac(p));
+  return { key: `sk-orbit-${p}.${sig}`, expiresAt: new Date(payload.exp).toISOString() };
+}
+
 const buckets = new Map();
 
 function checkAuth(req) {
@@ -75,22 +120,34 @@ function checkAuth(req) {
     return {
       status: 401,
       message:
-        'Missing API key. Send "Authorization: Bearer <key>". Create one with: node gateway/keys.js create',
+        'Missing API key. Send "Authorization: Bearer <key>". Generate one at /keys/ or with: node gateway/keys.js create',
     };
   }
-  const hash = sha256(m[1]);
+  const raw = m[1];
+  const hash = sha256(raw);
+
+  // 1) stateless signed key?
+  const signed = verifySignedKey(raw);
+  if (signed && signed.error) return { status: 401, message: `Invalid API key: ${signed.error}.` };
+  if (signed && signed.payload) {
+    return rateLimit(hash);
+  }
+  // 2) env / file key?
   const rec = loadKeys()[hash];
   if (!rec) return { status: 401, message: 'Invalid API key.' };
+  return rateLimit(hash);
+}
 
+function rateLimit(hash) {
   const now = Date.now();
-  const rpm = Number(rec.rpm) || DEFAULT_RPM;
+  const rpm = DEFAULT_RPM;
   const hits = (buckets.get(hash) || []).filter((t) => now - t < 60_000);
   if (hits.length >= rpm) {
     return { status: 429, message: `Rate limit exceeded (${rpm}/min for this key). Try again shortly.` };
   }
   hits.push(now);
   buckets.set(hash, hits);
-  return { rec };
+  return { ok: true };
 }
 
 function readBody(req) {
@@ -196,6 +253,29 @@ async function handleChat(req, res) {
   return sendJSON(res, 200, data);
 }
 
+/** Mint endpoint: POST /v1/keys with header x-admin-token. */
+async function handleMint(req, res) {
+  if (!KEY_ADMIN_TOKEN) {
+    return apiError(res, 503, 'Key minting is disabled: KEY_ADMIN_TOKEN is not configured on the server.', 'server_error');
+  }
+  if (!KEY_SIGNING_SECRET) {
+    return apiError(res, 503, 'Key minting is disabled: KEY_SIGNING_SECRET is not configured on the server.', 'server_error');
+  }
+  const admin = String(req.headers['x-admin-token'] || '');
+  const ok = admin.length === KEY_ADMIN_TOKEN.length && crypto.timingSafeEqual(Buffer.from(admin), Buffer.from(KEY_ADMIN_TOKEN));
+  if (!ok) {
+    return apiError(res, 403, 'Wrong admin token.', 'invalid_request_error');
+  }
+  // drain body (ignored) so keep-alive clients stay happy
+  try {
+    await readBody(req);
+  } catch {
+    /* empty body is fine */
+  }
+  const minted = mintKey();
+  return sendJSON(res, 201, { ...minted, base_url_path: '/api/v1' });
+}
+
 /** Strip the Vercel /api prefix so routes are identical everywhere. */
 function normalizePath(pathname) {
   if (pathname === '/api') return '/';
@@ -204,6 +284,15 @@ function normalizePath(pathname) {
 }
 
 function handler(req, res) {
+  // CORS — lets the /keys/ page (or any local page) call the gateway cross-origin
+  res.setHeader('access-control-allow-origin', '*');
+  res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
+  res.setHeader('access-control-allow-headers', 'authorization,content-type,x-admin-token');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    return res.end();
+  }
+
   const url = new URL(req.url || '/', 'http://localhost');
   const route = `${req.method} ${normalizePath(url.pathname)}`;
 
@@ -214,6 +303,7 @@ function handler(req, res) {
         provider: PROVIDER_BASE_URL,
         providerKey: PROVIDER_API_KEY ? 'set' : 'missing',
         models: MODELS.length,
+        minting: KEY_ADMIN_TOKEN && KEY_SIGNING_SECRET ? 'enabled' : 'disabled',
       });
     }
     if (route === 'GET /v1/models') {
@@ -223,8 +313,9 @@ function handler(req, res) {
       }
       return handleModels(res);
     }
+    if (route === 'POST /v1/keys') return handleMint(req, res);
     if (route === 'POST /v1/chat/completions') return handleChat(req, res);
-    return apiError(res, 404, `Unknown route: ${route}. Available: GET /v1/models, POST /v1/chat/completions, GET /health`);
+    return apiError(res, 404, `Unknown route: ${route}. Available: GET /v1/models, POST /v1/chat/completions, POST /v1/keys, GET /health`);
   };
 
   run().catch((e) => {

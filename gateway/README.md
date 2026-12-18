@@ -28,7 +28,13 @@ PROVIDER_API_KEY=sk-or-... node server.js
 |---|---|
 | `GET /v1/models` | OpenAI-format list of all Orbit models |
 | `POST /v1/chat/completions` | Authenticated passthrough, SSE streaming supported |
-| `GET /health` | Liveness check |
+| `POST /v1/keys` | Mint a signed `sk-orbit-…` key (header `x-admin-token`) |
+| `GET /health` | Liveness check (`minting: enabled/disabled`) |
+
+**Browser key page:** the site serves `keys/index.html` at `/keys/` — paste
+the admin token, click Generate, copy the key + Codex config. Signed keys are
+stateless (`sk-orbit-<payload>.<hmac>`, verified with `KEY_SIGNING_SECRET`,
+30-day expiry), so minting works on serverless hosts with no database.
 
 Unknown (non-`orbit/...`) model ids pass through untouched, so clients that
 send their own default model still work if your provider carries it.
