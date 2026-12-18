@@ -683,7 +683,14 @@ function handler(req, res) {
   }
 
   const url = new URL(req.url || '/', 'http://localhost');
-  const route = `${req.method} ${normalizePath(url.pathname)}`;
+  // vercel.json rewrites /api/* -> the /api function and passes the
+  // original tail as ?path=... — rebuild the real path from it.
+  let pathname = url.pathname;
+  const qp = url.searchParams.get('path');
+  if (qp !== null && (pathname === '/api' || pathname === '/api/')) {
+    pathname = '/api/' + String(qp).replace(/^\/+/, '');
+  }
+  const route = `${req.method} ${normalizePath(pathname)}`;
 
   const run = async () => {
     if (route === 'GET /health') {
