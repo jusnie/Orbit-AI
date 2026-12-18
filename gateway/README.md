@@ -30,9 +30,9 @@ PROVIDER_API_KEY=sk-or-... node server.js
 | `POST /v1/chat/completions` | Authenticated passthrough, SSE streaming supported |
 | `POST /v1/keys` | Mint a signed `sk-orbit-…` key (header `x-admin-token`) |
 | `GET /v1/images/models` | Image-generation model list (provider passthrough) |
-| `POST /v1/images` (+ `/generations`) | Text-to-image, sync — returns image URL or base64 |
+| `POST /v1/images` (+ `/generations`) | Text-to-image, sync — key or free daily trial |
 | `GET /v1/videos/models` | Video-generation model list (provider passthrough) |
-| `POST /v1/videos` | Submit async video job → `{id, status, polling_url}` |
+| `POST /v1/videos` | Submit async video job → `{id, status, polling_url, media_token}` (key or free trial) |
 | `GET /v1/videos/:id` | Poll job status until `completed` |
 | `GET /v1/videos/:id/content` | Download the generated MP4 |
 | `GET /health` | Liveness check (`minting: enabled/disabled`) |
@@ -64,6 +64,7 @@ Rate limit: `RATE_LIMIT_RPM` per key (default 30/min).
 | `PROVIDER_API_KEY` | — (required) | Your provider key (server-side secret) |
 | `PORT` | `8787` | Gateway port |
 | `RATE_LIMIT_RPM` | `30` | Requests/minute/key |
+| `MEDIA_FREE_PER_DAY` | `2` | Anonymous image/video trials per IP per day (0 = key required) |
 | `KEYS_FILE` | `./keys.json` | Key store location |
 
 ## Codex settings
