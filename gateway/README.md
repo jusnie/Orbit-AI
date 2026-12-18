@@ -26,7 +26,7 @@ PROVIDER_API_KEY=sk-or-... node server.js
 
 | Route | Purpose |
 |---|---|
-| `GET /v1/models` | OpenAI-format list of all Orbit models |
+| `GET /v1/models` | OpenAI-format list of all Orbit models — **57**: 10 classic aliases + all **47 site-picker models** as `orbit/<slug>` (e.g. `orbit/gpt-6-3-astra`, `orbit/claude-fable-5-2`) |
 | `POST /v1/chat/completions` | Authenticated passthrough, SSE streaming supported |
 | `POST /v1/keys` | Mint a signed `sk-orbit-…` key (header `x-admin-token`) |
 | `GET /v1/images/models` | Image-generation model list (provider passthrough) |
@@ -95,6 +95,15 @@ calls it upstream:
 
 ```json
 { "id": "orbit/claude", "name": "Claude Sonnet", "upstream": "anthropic/claude-sonnet-4" }
+```
+
+Site-picker aliases skip the static `upstream` and use a `vendor` instead —
+the gateway resolves it against the provider's **live** `/models` catalog at
+request time (6h cache, text-output models only), so aliases never point at
+dead slugs:
+
+```json
+{ "id": "orbit/gpt-6-3-astra", "name": "GPT 6.3 Astra", "vendor": "openai" }
 ```
 
 ## Deploying

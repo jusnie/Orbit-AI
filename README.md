@@ -43,6 +43,11 @@ env_key = "ORBIT_API_KEY"
 wire_api = "chat"
 ```
 
+All **47 site-picker models** are also available in Codex as `orbit/<slug>` —
+e.g. `orbit/gpt-6-3-astra`, `orbit/claude-fable-5-2`, `orbit/gemini-4-carbon`,
+`orbit/grok-4-7`, `orbit/glm-5-4`, `orbit/kimi-k3-1-pro`, `orbit/auto`.
+Each resolves live to its vendor's current OpenRouter model (never a dead slug).
+
 ```bash
 export ORBIT_API_KEY=sk-orbit-...        # from: node keys.js create
 codex
