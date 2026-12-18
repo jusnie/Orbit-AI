@@ -2,7 +2,9 @@
  * OrbitAi media studio — adds Image / Video mode buttons to the TOP of the
  * type bar (footer .bar) of the OrbitAi chat UI (SVG icons, no emoji).
  *
- * - Chat mode (default) is untouched: the app's own send pipeline runs.
+ * - Chat mode: EVERY plain-chat message is routed through the OrbitAi
+ *   gateway (POST /chat/completions with the visitor's sk-orbit key) —
+ *   the app's direct-to-provider pipeline is bypassed entirely.
  * - Image / Video mode: Enter or the send button is intercepted (capture phase)
  *   and the prompt is sent to the OrbitAi gateway instead:
  *       POST {base}/images/generations   (sync, returns image)
@@ -20,14 +22,15 @@
 (function () {
   'use strict';
 
-  console.log('[orbit] gen.js v12 active — chat intent + image analysis');
+  console.log('[orbit] gen.js v13 active — routed chat via Orbit gateway');
 
   var LS_KEY = 'orbit_user_key';
   var LS_BASE = 'orbit_api_base';
   var LS_MEDIA = 'orbit_media_token'; // 24h poll token from anonymous trials
   var mode = 'chat';
   var busy = false;
-  var pendingJob = null; // {type:'media'|'analyze', text, mode} waiting for a key
+  var pendingJob = null; // {type:'media'|'analyze'|'chat', text, mode/resume} waiting for a key
+  var chatHistory = []; // [{role, content}] — sent with every gateway chat call
 
   function apiBase() {
     var b = (localStorage.getItem(LS_BASE) || '').replace(/\/+$/, '');
@@ -132,7 +135,9 @@
         var job = pendingJob; // grab BEFORE closeKeyModal() clears it
         pendingJob = null;
         closeKeyModal();
-        if (job && job.type === 'analyze') {
+        if (job && job.type === 'chat') {
+          runChat(job.text, job.resume);
+        } else if (job && job.type === 'analyze') {
           var f = attachedImages(); // files kept in the input until success
           if (f.length) runAnalyze(job.text, f);
         } else if (job) {
@@ -515,6 +520,96 @@
       });
   }
 
+  /* ---------- routed chat: EVERY plain message goes through our gateway ---------- */
+  function slugifySiteModel(name) {
+    var s = String(name || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return s === 'orbitai' ? 'orbitai-default' : s;
+  }
+
+  function runChat(text, resume) {
+    if (busy) return;
+    if (!key()) {
+      // chat rides the visitor's own sk-orbit key — the provider key never reaches the browser
+      pendingJob = { type: 'chat', text: text, resume: !!resume };
+      openKeyModal(
+        'Chat now runs through your OrbitAi key. Paste an sk-orbit-… key to continue — it stays in this browser only.'
+      );
+      return;
+    }
+    busy = true;
+    var done = function () {
+      busy = false;
+    };
+    var siteModel = siteModelName();
+    if (!resume) addUserBubble(text);
+    chatHistory.push({ role: 'user', content: text });
+    var txt = addMsg();
+    who(txt, 'Chat · ' + siteModel, ICON.chat);
+    var status = document.createElement('div');
+    status.className = 'gstatus';
+    status.textContent = 'Thinking…';
+    txt.appendChild(status);
+    scrollDown();
+
+    fetch(apiBase() + '/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key() },
+      body: JSON.stringify({
+        model: 'orbit/' + slugifySiteModel(siteModel),
+        messages: chatHistory.slice(),
+      }),
+    })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          if (!r.ok) throw { http: r.status, body: t };
+          var j;
+          try {
+            j = JSON.parse(t);
+          } catch (e) {
+            throw { http: 200, body: t };
+          }
+          var reply = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+          if (!reply) throw { http: 200, body: t };
+          status.remove();
+          chatHistory.push({ role: 'assistant', content: reply });
+          var p = document.createElement('p');
+          p.textContent = reply;
+          txt.appendChild(p);
+          var cap = document.createElement('div');
+          cap.className = 'gcap';
+          cap.textContent = 'via ' + (j.model || siteModel);
+          txt.appendChild(cap);
+          scrollDown();
+        });
+      })
+      .then(done, function (e) {
+        chatHistory.pop(); // drop the unanswered user turn — a retry resends it
+        if (e && e.http) {
+          if (e.http === 401 || e.http === 403) {
+            pendingJob = { type: 'chat', text: text, resume: true }; // bubble already on screen
+          }
+          apiFail(status, e.http, e.body);
+        } else {
+          fail(status, e && e.message ? e.message : String(e));
+        }
+        done();
+      });
+  }
+
+  // If the site clears the chat (new conversation), start our history over too.
+  try {
+    if (chatEl) {
+      new MutationObserver(function () {
+        if (!chatEl.querySelector('.msg')) chatHistory = [];
+      }).observe(chatEl, { childList: true });
+    }
+  } catch (e) {
+    /* no MutationObserver (old browsers/tests) */
+  }
+
   /* ---------- chat-mode hooks: attached images + generation intent ---------- */
   function attachedImages() {
     var f = document.getElementById('file');
@@ -719,11 +814,20 @@
         return;
       }
 
-      // chat mode — only take over for attached images or a generation request
+      // chat mode: attached images / generation intent / PLAIN CHAT — all ours
       var cv = (inp.value || '').trim();
       var files = attachedImages();
       var intent = files.length ? null : detectIntent(cv);
-      if (!files.length && !intent) return; // normal chat: app handles it
+      if (!files.length && !intent) {
+        if (!cv) return; // empty: nothing to send
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        if (busy) return;
+        swallowEnter = true;
+        var plain = consumeInput();
+        if (plain) runChat(plain);
+        return;
+      }
       e.stopImmediatePropagation();
       e.preventDefault();
       if (busy) return;
@@ -753,7 +857,15 @@
       var cv = (inp.value || '').trim();
       var files = attachedImages();
       var intent = files.length ? null : detectIntent(cv);
-      if (!files.length && !intent) return;
+      if (!files.length && !intent) {
+        if (!cv) return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        if (busy) return;
+        var plain = consumeInput();
+        if (plain) runChat(plain);
+        return;
+      }
       e.stopImmediatePropagation();
       e.preventDefault();
       if (busy) return;
