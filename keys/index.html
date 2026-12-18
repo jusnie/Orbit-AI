@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OrbitAi — API Keys</title>
+<link rel="icon" type="image/png" href="/IORBIT/assets/app_icon.png">
+<style>
+  :root { --bg:#0b0d10; --card:#14171c; --line:#232830; --fg:#e8eaed; --mut:#8b93a1; --acc:#0a7cff; --ok:#2ecc71; --err:#ff5c5c; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; display:flex; justify-content:center; padding:40px 16px; }
+  .wrap { width:100%; max-width:640px; }
+  h1 { font-size:26px; margin:0 0 4px; }
+  h1 span { color:var(--acc); }
+  .sub { color:var(--mut); margin:0 0 24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
+  label { display:block; font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:14px 0 6px; }
+  label:first-child { margin-top:0; }
+  input { width:100%; padding:11px 13px; border-radius:9px; border:1px solid var(--line); background:#0e1116; color:var(--fg); font-size:14px; outline:none; }
+  input:focus { border-color:var(--acc); }
+  button { margin-top:18px; width:100%; padding:13px; border:0; border-radius:9px; background:var(--acc); color:#fff; font-size:15px; font-weight:600; cursor:pointer; }
+  button:hover { filter:brightness(1.1); }
+  button:disabled { opacity:.5; cursor:wait; }
+  .keybox { display:none; margin-top:16px; }
+  .keybox.show { display:block; }
+  .key { word-break:break-all; background:#0e1116; border:1px dashed var(--acc); border-radius:9px; padding:12px; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; color:var(--ok); }
+  .row { display:flex; gap:8px; margin-top:8px; }
+  .row button { margin-top:0; flex:1; background:#1d232c; color:var(--fg); font-weight:500; }
+  .meta { font-size:12px; color:var(--mut); margin-top:8px; }
+  pre { background:#0e1116; border:1px solid var(--line); border-radius:9px; padding:12px; overflow:auto; font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace; color:#c9d1d9; margin:8px 0 0; }
+  .msg { display:none; margin-top:14px; padding:11px 13px; border-radius:9px; font-size:14px; }
+  .msg.show { display:block; }
+  .msg.err { background:rgba(255,92,92,.1); border:1px solid var(--err); color:#ffb3b3; }
+  .msg.ok { background:rgba(46,204,113,.08); border:1px solid var(--ok); color:#a9f0c6; }
+  .steps { color:var(--mut); font-size:13.5px; padding-left:18px; margin:0; }
+  .steps li { margin:5px 0; }
+  code { background:#1d232c; padding:1px 6px; border-radius:5px; font-size:12.5px; }
+  a { color:var(--acc); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Orbit<span>Ai</span> · API Keys</h1>
+  <p class="sub">Generate a key, drop it into Codex, use every OrbitAi model.</p>
+
+  <div class="card">
+    <label for="base">Gateway base URL</label>
+    <input id="base" placeholder="https://your-site.example/api/v1" autocomplete="off">
+    <label for="admin">Admin token</label>
+    <input id="admin" type="password" placeholder="KEY_ADMIN_TOKEN" autocomplete="off">
+    <button id="go">Generate API key</button>
+    <div id="msg" class="msg"></div>
+
+    <div id="keybox" class="keybox">
+      <label>Your new key (shown once — copy it now)</label>
+      <div class="key" id="key"></div>
+      <div class="row">
+        <button id="copy">Copy key</button>
+        <button id="copycfg">Copy Codex config</button>
+      </div>
+      <div class="meta" id="exp"></div>
+
+      <label>Codex settings</label>
+      <pre id="cfg"></pre>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong style="font-size:14px">How it works</strong>
+    <ol class="steps">
+      <li>Paste your admin token above (saved only in this browser).</li>
+      <li>Click <em>Generate</em> — you get an <code>sk-orbit-…</code> key, valid 30 days.</li>
+      <li>Put the key + config into <code>~/.codex/config.toml</code>, set <code>ORBIT_API_KEY</code>.</li>
+      <li>Run <code>codex</code> — all OrbitAi models appear in the picker.</li>
+    </ol>
+  </div>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var base = $('base'), admin = $('admin'), msg = $('msg');
+
+  // defaults: same origin (works on the hosted site), remembered locally
+  base.value = localStorage.getItem('orbit_api_base') || (location.origin + '/api/v1');
+  admin.value = localStorage.getItem('orbit_admin_token') || '';
+
+  function show(text, kind) {
+    msg.textContent = text;
+    msg.className = 'msg show ' + kind;
+  }
+
+  function snippet(key) {
+    return 'model = "orbit"\nmodel_provider = "orbit"\n\n' +
+      '[model_providers.orbit]\nname = "OrbitAi"\nbase_url = "' + base.value.trim() + '"\n' +
+      'env_key = "ORBIT_API_KEY"\nwire_api = "chat"\n\n' +
+      '# then in your shell:\n# export ORBIT_API_KEY=' + key;
+  }
+
+  $('go').addEventListener('click', function () {
+    var b = base.value.trim().replace(/\/+$/, '');
+    var t = admin.value;
+    if (!b || !t) { show('Base URL and admin token are both required.', 'err'); return; }
+    localStorage.setItem('orbit_api_base', b);
+    localStorage.setItem('orbit_admin_token', t);
+    $('go').disabled = true;
+    show('Generating…', 'ok');
+    fetch(b + '/keys', {
+      method: 'POST',
+      headers: { 'x-admin-token': t, 'content-type': 'application/json' },
+      body: '{}'
+    }).then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
+      .then(function (res) {
+        $('go').disabled = false;
+        if (res.s !== 201 || !res.j.key) {
+          show((res.j.error && res.j.error.message) || ('Failed (HTTP ' + res.s + ')'), 'err');
+          return;
+        }
+        show('Key generated — copy it now, it is not shown again.', 'ok');
+        $('key').textContent = res.j.key;
+        $('cfg').textContent = snippet(res.j.key);
+        $('exp').textContent = 'Expires: ' + (res.j.expiresAt || '30 days') + '  ·  rate limit: server default';
+        $('keybox').classList.add('show');
+      }).catch(function (e) {
+        $('go').disabled = false;
+        show('Could not reach the gateway: ' + e.message, 'err');
+      });
+  });
+
+  function copyText(text, btn, label) {
+    navigator.clipboard.writeText(text).then(function () {
+      var old = btn.textContent; btn.textContent = 'Copied!'; 
+      setTimeout(function () { btn.textContent = old; }, 1200);
+    }).catch(function () { show('Copy failed — select the text manually.', 'err'); });
+  }
+  $('copy').addEventListener('click', function () { copyText($('key').textContent, $('copy')); });
+  $('copycfg').addEventListener('click', function () { copyText($('cfg').textContent, $('copycfg')); });
+})();
+</script>
+</body>
+</html>

@@ -21,8 +21,13 @@ rate limits, and streaming.
 ```bash
 cd gateway
 PROVIDER_API_KEY=sk-or-... node server.js     # provider = OpenRouter by default
-node keys.js create my-laptop                  # mint a user key
+node keys.js create my-laptop                  # mint a user key (CLI)
 ```
+
+**Or generate keys from the browser:** open
+`https://orbit-ai-jusnies-projects.vercel.app/keys/` → paste your admin
+token → **Generate** → copy the `sk-orbit-…` key and the ready-made Codex
+config. Keys are stateless (HMAC-signed), valid 30 days, rate-limited.
 
 **Settings the user pastes into `~/.codex/config.toml`:**
 
