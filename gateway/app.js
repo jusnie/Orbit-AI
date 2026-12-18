@@ -40,6 +40,9 @@ const CHAT_BASE_URL = String(process.env.CHAT_BASE_URL || '').replace(/\/+$/, ''
 const CHAT_API_KEY = process.env.CHAT_API_KEY || '';
 const chatBase = () => CHAT_BASE_URL || PROVIDER_BASE_URL;
 const chatKey = () => CHAT_API_KEY || PROVIDER_API_KEY;
+// Chat-lane output cap: Groq rejects max_tokens above the model's limit
+// (e.g. 16384 on qwen/qwen3.8-27b) — clamp before forwarding. 0 = no clamp.
+const CHAT_MAX_TOKENS = Number(process.env.CHAT_MAX_TOKENS || (CHAT_BASE_URL ? 16384 : 0));
 const KEYS_FILE = process.env.KEYS_FILE || path.join(__dirname, 'keys.json');
 const DEFAULT_RPM = Math.max(1, Number(process.env.RATE_LIMIT_RPM || 30));
 const KEY_SIGNING_SECRET = process.env.KEY_SIGNING_SECRET || '';
@@ -303,6 +306,17 @@ async function handleChat(req, res) {
     upstreamModel = requestedModel; // passthrough: caller named a provider id directly
   }
   const payload = { ...body, model: upstreamModel };
+
+  // Clamp output-token requests to the active lane's per-model limit
+  // (Groq 400s above it; OpenRouter lane defaults to no clamp).
+  if (CHAT_MAX_TOKENS > 0) {
+    if (typeof payload.max_tokens === 'number' && payload.max_tokens > CHAT_MAX_TOKENS) {
+      payload.max_tokens = CHAT_MAX_TOKENS;
+    }
+    if (typeof payload.max_completion_tokens === 'number' && payload.max_completion_tokens > CHAT_MAX_TOKENS) {
+      payload.max_completion_tokens = CHAT_MAX_TOKENS;
+    }
+  }
 
   if (!chatKey()) {
     return apiError(
@@ -861,6 +875,7 @@ function handler(req, res) {
         providerKey: PROVIDER_API_KEY ? 'set' : 'missing',
         chatBase: CHAT_BASE_URL || null,
         chatKey: CHAT_BASE_URL ? (CHAT_API_KEY ? 'set' : 'missing') : 'off',
+        chatMaxTokens: CHAT_MAX_TOKENS,
         models: MODELS.length,
         minting: KEY_ADMIN_TOKEN && KEY_SIGNING_SECRET ? 'enabled' : 'disabled',
         mediaFreePerDay: MEDIA_FREE_PER_DAY,
