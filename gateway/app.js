@@ -41,7 +41,9 @@ const KEY_ADMIN_TOKEN = process.env.KEY_ADMIN_TOKEN || '';
 // (0 disables — every media request then needs an sk-orbit key). Best-effort
 // per-instance counter; keys/tokens stay the primary auth path.
 const MEDIA_FREE_PER_DAY = Math.max(0, Number(process.env.MEDIA_FREE_PER_DAY ?? 2));
-const BODY_LIMIT = 2_000_000; // 2 MB
+const BODY_LIMIT = 5_000_000; // 5 MB (analyze carries base64 images; Vercel caps ~4.5 MB anyway)
+const MAX_ANALYZE_IMAGES = 3;
+const MAX_IMAGE_CHARS = 1_200_000; // ~900 KB raw after base64
 const KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000; // signed keys live 30 days
 
 let catalog;
@@ -546,6 +548,123 @@ async function handleVideoContent(req, res, id, searchParams) {
   return res.end();
 }
 
+/* ---------------- Vision analysis: POST /v1/analyze ----------------------- */
+
+// OpenRouter's public /models catalog, cached — used to pick a live
+// vision-capable model matching the visitor's chosen site vendor.
+let visionCatalog = null; // { all: [], vision: [], at }
+
+async function loadVisionCatalog() {
+  if (visionCatalog && Date.now() - visionCatalog.at < 6 * 60 * 60 * 1000) return visionCatalog;
+  const empty = { all: [], vision: [], at: Date.now() };
+  try {
+    const r = await fetch(`${PROVIDER_BASE_URL}/models`, {
+      headers: PROVIDER_API_KEY ? { authorization: `Bearer ${PROVIDER_API_KEY}` } : {},
+    });
+    if (!r.ok) throw new Error(`catalog HTTP ${r.status}`);
+    const j = await r.json();
+    const data = Array.isArray(j.data) ? j.data : [];
+    const all = data.map((m) => m && m.id).filter(Boolean);
+    const vision = data
+      .filter((m) => Array.isArray(m.input_modalities) && m.input_modalities.includes('image'))
+      .map((m) => m.id)
+      .filter(Boolean);
+    visionCatalog = { all, vision: vision.length ? vision : all, at: Date.now() };
+  } catch {
+    visionCatalog = empty;
+  }
+  return visionCatalog;
+}
+
+async function resolveVisionModel(vendor) {
+  const cat = await loadVisionCatalog();
+  const pool = cat.vision;
+  if (!pool.length) return 'google/gemini-2.5-flash'; // last-resort slug
+  const v = String(vendor || '').toLowerCase();
+  const kw = /gpt|openai/.test(v) ? ['openai/']
+    : /claude|anthropic/.test(v) ? ['anthropic/']
+    : /gemini|google|gemma/.test(v) ? ['google/gemini']
+    : /grok|x\.?\s?ai/.test(v) ? ['x-ai/', 'xai/']
+    : /qwen/.test(v) ? ['qwen/']
+    : /deepseek/.test(v) ? ['deepseek/']
+    : /mistral|ministral/.test(v) ? ['mistral/']
+    : /kimi|moonshot/.test(v) ? ['moonshot/']
+    : /glm|zhipu|z\.?\s?ai/.test(v) ? ['z-ai/', 'zhipu/']
+    : /meta|llama|muse/.test(v) ? ['meta/']
+    : [];
+  for (const k of kw) {
+    const hit = pool.find((id) => id.toLowerCase().includes(k));
+    if (hit) return hit;
+  }
+  const cheap = pool.find((id) => id.includes('gemini') && id.includes('flash'));
+  return cheap || pool[0];
+}
+
+/** POST /v1/analyze — image understanding. {prompt, images:[dataUrl], vendor} */
+async function handleAnalyze(req, res) {
+  if (!guardMediaSubmit(req, res)) return; // free daily trial OR sk-orbit key
+  if (!guardProvider(res)) return;
+  let body;
+  try {
+    body = JSON.parse((await readBody(req)).toString('utf8'));
+  } catch (e) {
+    return apiError(res, e.status || 400, e.message || 'Invalid JSON body');
+  }
+  const images = Array.isArray(body && body.images) ? body.images.slice(0, MAX_ANALYZE_IMAGES) : [];
+  if (!images.length) {
+    return apiError(res, 400, '"images" is required: an array of data:image/...;base64,... URLs.');
+  }
+  for (const im of images) {
+    if (typeof im !== 'string' || !im.startsWith('data:image/') || im.length > MAX_IMAGE_CHARS) {
+      return apiError(
+        res,
+        400,
+        `Each image must be a data:image URL under ${Math.round(MAX_IMAGE_CHARS / 1000)}KB (downscale client-side).`
+      );
+    }
+  }
+  const prompt =
+    typeof body.prompt === 'string' && body.prompt.trim()
+      ? body.prompt
+      : 'Describe and analyze this image in detail.';
+  const model = await resolveVisionModel(typeof body.vendor === 'string' ? body.vendor : '');
+
+  const content = [{ type: 'text', text: prompt }];
+  for (const im of images) content.push({ type: 'image_url', image_url: { url: im } });
+
+  let up;
+  try {
+    up = await fetch(`${PROVIDER_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${PROVIDER_API_KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content }],
+        max_tokens: 1200,
+      }),
+    });
+  } catch (e) {
+    return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+  }
+  const text = await up.text();
+  if (!up.ok) {
+    res.writeHead(up.status, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(text);
+  }
+  let reply = '';
+  try {
+    const j = JSON.parse(text);
+    const msg = j.choices && j.choices[0] && j.choices[0].message;
+    if (msg) {
+      reply = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content || '');
+    }
+  } catch {
+    /* not JSON */
+  }
+  if (!reply) return apiError(res, 502, 'Vision provider returned no content.', 'server_error');
+  return sendJSON(res, 200, { reply, model });
+}
+
 /** Strip the Vercel /api prefix so routes are identical everywhere. */
 function normalizePath(pathname) {
   if (pathname === '/api') return '/';
@@ -590,6 +709,7 @@ function handler(req, res) {
     if (route === 'POST /v1/images' || route === 'POST /v1/images/generations') return handleImageGen(req, res);
     if (route === 'GET /v1/videos/models') return handleMediaModels(req, res, 'videos');
     if (route === 'POST /v1/videos') return handleVideoSubmit(req, res);
+    if (route === 'POST /v1/analyze') return handleAnalyze(req, res);
     let m;
     if ((m = /^GET \/v1\/videos\/([^/]+)\/content$/.exec(route))) {
       return handleVideoContent(req, res, decodeURIComponent(m[1]), url.searchParams);
@@ -602,7 +722,7 @@ function handler(req, res) {
       404,
       `Unknown route: ${route}. Available: GET /v1/models, POST /v1/chat/completions, POST /v1/keys, ` +
         'GET /v1/images/models, POST /v1/images, GET /v1/videos/models, POST /v1/videos, ' +
-        'GET /v1/videos/:id, GET /v1/videos/:id/content, GET /health'
+        'GET /v1/videos/:id, GET /v1/videos/:id/content, POST /v1/analyze, GET /health'
     );
   };
 

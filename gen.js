@@ -25,7 +25,7 @@
   var LS_MEDIA = 'orbit_media_token'; // 24h poll token from anonymous trials
   var mode = 'chat';
   var busy = false;
-  var pending = null; // prompt waiting for a key
+  var pendingJob = null; // {type:'media'|'analyze', text, mode} waiting for a key
 
   function apiBase() {
     var b = (localStorage.getItem(LS_BASE) || '').replace(/\/+$/, '');
@@ -61,6 +61,8 @@
       '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="14" height="14" rx="2"/><path d="m16 9 6-3v12l-6-3"/></svg>',
     alert:
       '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>',
+    eye:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
   };
 
   /* ---------- inject styles ---------- */
@@ -125,11 +127,15 @@
         var v = modal.querySelector('#genKi').value.trim();
         if (!v) return;
         localStorage.setItem(LS_KEY, v);
-        var p = pending; // grab BEFORE closeKeyModal() clears it
-        pending = null;
+        var job = pendingJob; // grab BEFORE closeKeyModal() clears it
+        pendingJob = null;
         closeKeyModal();
-        if (mode !== 'chat') ensureEngines(kindOf(mode)).catch(function () {});
-        if (p) runGeneration(p);
+        if (job && job.type === 'analyze') {
+          var f = attachedImages(); // files kept in the input until success
+          if (f.length) runAnalyze(job.text, f);
+        } else if (job) {
+          runGeneration(job.text, job.mode);
+        }
       });
       modal.querySelector('#genKi').addEventListener('keydown', function (e) {
         e.stopPropagation();
@@ -464,10 +470,10 @@
       });
   }
 
-  function runGeneration(prompt) {
+  function runGeneration(prompt, forcedMode) {
     if (busy) return;
-    var uiMode = mode; // 'image' | 'video' (labels, icons)
-    var kind = kindOf(mode); // 'images' | 'videos' (gateway resources)
+    var uiMode = forcedMode || mode; // 'image' | 'video' (labels, icons)
+    var kind = kindOf(uiMode); // 'images' | 'videos' (gateway resources)
     busy = true;
     var done = function () {
       busy = false;
@@ -483,7 +489,7 @@
     var status = document.createElement('div');
     status.className = 'gstatus';
     status.textContent =
-      uiMode === 'image' ? 'Painting your image…' : 'Rolling video… this can take a minute or two.';
+      uiMode === 'image' ? 'Generating image…' : 'Generating video… (takes a minute or two)';
     txt.appendChild(status);
     scrollDown();
 
@@ -496,7 +502,9 @@
       })
       .then(done, function (e) {
         if (e && e.http) {
-          if (e.http === 401 || e.http === 403) pending = prompt; // resume after key save
+          if (e.http === 401 || e.http === 403) {
+            pendingJob = { type: 'media', text: prompt, mode: uiMode }; // resume after key save
+          }
           apiFail(status, e.http, e.body);
         } else {
           fail(status, e && e.message ? e.message : String(e));
@@ -505,25 +513,207 @@
       });
   }
 
-  /* ---------- intercept Enter / send while a gen mode is active ---------- */
+  /* ---------- chat-mode hooks: attached images + generation intent ---------- */
+  function attachedImages() {
+    var f = document.getElementById('file');
+    if (!f || !f.files || !f.files.length) return [];
+    var out = [];
+    for (var i = 0; i < f.files.length && out.length < 3; i++) {
+      if (/^image\//.test(f.files[i].type || '')) out.push(f.files[i]);
+    }
+    return out;
+  }
+
+  function looksLikeQuestion(t) {
+    return (
+      t.indexOf('?') !== -1 ||
+      /^\s*(how|what|why|when|where|who|which|explain|tell|describe|difference|is|are|do|does|did|can|could|would|should)\b/i.test(
+        t
+      )
+    );
+  }
+
+  /** 'image' | 'video' | null — is this chat message asking to GENERATE media? */
+  function detectIntent(t) {
+    t = String(t || '').trim();
+    if (!t || t.length > 600) return null;
+    if (looksLikeQuestion(t)) {
+      // keep direct imperatives: "Can you generate an image of a cat?"
+      if (
+        !/^\s*(can|could|would|will|please|just)?\s*(you\s+)?(generate|create|make|draw|give me|show me)\b/i.test(
+          t
+        )
+      )
+        return null;
+    }
+    var verb = '(?:generate|create|make|draw|design|render|paint|produce|want|give me|show me)';
+    var vid = new RegExp(
+      verb + '[^.!?\\n]{0,60}(?:video|videos|clip|clips|animation|movie|reel|footage)',
+      'i'
+    );
+    var img = new RegExp(
+      verb +
+        '[^.!?\\n]{0,60}(?:image|images|picture|pictures|photo|photos|pic|pics|art|artwork|wallpaper|logo|poster|illustration|drawing|avatar|banner|meme)',
+      'i'
+    );
+    if (vid.test(t) || /\b(?:text[ -]to[ -]video|t2v|sora)\b/i.test(t)) return 'video';
+    if (img.test(t) || /\b(?:text[ -]to[ -]image|txt2img|dall[ -]?e)\b/i.test(t)) return 'image';
+    return null;
+  }
+
+  /** Downscale to <=1024px JPEG (keeps payloads small for /v1/analyze). */
+  function fileToDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onerror = function () {
+        reject(new Error('Could not read the attached image.'));
+      };
+      fr.onload = function () {
+        var original = fr.result;
+        var img = new Image();
+        var settled = false;
+        var finish = function (v) {
+          if (settled) return;
+          settled = true;
+          resolve(v);
+        };
+        img.onerror = function () {
+          finish(original);
+        };
+        img.onload = function () {
+          try {
+            var max = 1024;
+            var w = img.width || 0;
+            var h = img.height || 0;
+            if (!w || !h) return finish(original);
+            var scale = Math.min(1, max / Math.max(w, h));
+            if (scale === 1 && String(original).length < 900000) return finish(original);
+            var c = document.createElement('canvas');
+            c.width = Math.round(w * scale);
+            c.height = Math.round(h * scale);
+            var ctx = c.getContext('2d');
+            if (!ctx) return finish(original);
+            ctx.drawImage(img, 0, 0, c.width, c.height);
+            finish(c.toDataURL('image/jpeg', 0.8));
+          } catch (err) {
+            finish(original);
+          }
+        };
+        img.src = original;
+      };
+      fr.readAsDataURL(file);
+    });
+  }
+
+  function consumeInput() {
+    var v = (inp.value || '').trim();
+    inp.value = '';
+    if (inp.dispatchEvent) inp.dispatchEvent(new Event('input', { bubbles: true }));
+    return v;
+  }
+
+  /** Image analysis via POST /v1/analyze (free trials / keys, vision model). */
+  function runAnalyze(text, files) {
+    if (busy || !files || !files.length) return;
+    busy = true;
+    var done = function () {
+      busy = false;
+    };
+    var siteModel = siteModelName();
+    var prompt = (text || '').trim();
+    addUserBubble(prompt || 'Analyze this image');
+    var txt = addMsg();
+    who(txt, 'Analyze · ' + siteModel, ICON.eye);
+    var status = document.createElement('div');
+    status.className = 'gstatus';
+    status.textContent = 'Analyzing image…';
+    txt.appendChild(status);
+    scrollDown();
+
+    Promise.all(files.map(fileToDataUrl))
+      .then(function (imgs) {
+        return fetch(apiBase() + '/analyze', {
+          method: 'POST',
+          headers: mediaHeaders(),
+          body: JSON.stringify({ prompt: prompt, images: imgs, vendor: siteModel }),
+        });
+      })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          if (!r.ok) throw { http: r.status, body: t };
+          var j;
+          try {
+            j = JSON.parse(t);
+          } catch (e) {
+            throw { http: 200, body: t };
+          }
+          if (!j.reply) throw { http: 200, body: t };
+          // success — clear the attach input so the app doesn't resend it
+          var fi = document.getElementById('file');
+          if (fi) {
+            try {
+              fi.value = '';
+            } catch (e) {
+              /* read-only in tests */
+            }
+          }
+          var at = document.getElementById('attached');
+          if (at) at.hidden = true;
+          status.remove();
+          var p = document.createElement('p');
+          p.textContent = j.reply;
+          txt.appendChild(p);
+          var cap = document.createElement('div');
+          cap.className = 'gcap';
+          cap.textContent = 'via ' + (j.model || 'vision model');
+          txt.appendChild(cap);
+          scrollDown();
+        });
+      })
+      .then(done, function (e) {
+        if (e && e.http) {
+          if (e.http === 401 || e.http === 403) pendingJob = { type: 'analyze', text: text };
+          apiFail(status, e.http, e.body);
+        } else {
+          fail(status, e && e.message ? e.message : String(e));
+        }
+        done();
+      });
+  }
+
+  /* ---------- intercept: gen modes always; chat mode on intent/attach ---------- */
   function active() {
     return mode !== 'chat';
   }
 
+  var swallowEnter = false;
+
   document.addEventListener(
     'keydown',
     function (e) {
-      if (!active() || e.target !== inp) return;
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      if (e.target !== inp || e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+
+      if (active()) {
         e.stopImmediatePropagation();
         e.preventDefault();
         var v = (inp.value || '').trim();
         if (!v || busy) return;
-        inp.value = '';
-        if (inp.dispatchEvent) inp.dispatchEvent(new Event('input', { bubbles: true }));
-        runGeneration(v);
+        runGeneration(consumeInput());
+        return;
       }
-      // Shift+Enter (newlines) and other keys: let the app handle them normally.
+
+      // chat mode — only take over for attached images or a generation request
+      var cv = (inp.value || '').trim();
+      var files = attachedImages();
+      var intent = files.length ? null : detectIntent(cv);
+      if (!files.length && !intent) return; // normal chat: app handles it
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      if (busy) return;
+      var text = consumeInput();
+      swallowEnter = true;
+      if (files.length) runAnalyze(text, files);
+      else runGeneration(text, intent);
     },
     true
   );
@@ -531,31 +721,47 @@
   document.addEventListener(
     'click',
     function (e) {
-      if (!active()) return;
       var t = e.target;
-      if (t && t.closest && t.closest('#send')) {
+      if (!t || !t.closest || !t.closest('#send')) return;
+
+      if (active()) {
         e.stopImmediatePropagation();
         e.preventDefault();
         if (busy) return;
-        var v = (inp.value || '').trim();
-        if (!v) return;
-        inp.value = '';
-        if (inp.dispatchEvent) inp.dispatchEvent(new Event('input', { bubbles: true }));
-        runGeneration(v);
+        if (!(inp.value || '').trim()) return;
+        runGeneration(consumeInput());
+        return;
       }
+
+      var cv = (inp.value || '').trim();
+      var files = attachedImages();
+      var intent = files.length ? null : detectIntent(cv);
+      if (!files.length && !intent) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      if (busy) return;
+      var text = consumeInput();
+      if (files.length) runAnalyze(text, files);
+      else runGeneration(text, intent);
     },
     true
   );
 
-  /* Enter on keyup too: some builds listen on keyup — swallow it so the app
-     never fires its own send after ours already ran. */
+  /* Enter on keyup too: swallow it in gen modes always, and in chat mode only
+     when we already consumed that Enter — the app must never double-send. */
   document.addEventListener(
     'keyup',
     function (e) {
-      if (!active() || e.target !== inp) return;
-      if (e.key === 'Enter') {
+      if (e.target !== inp || e.key !== 'Enter') return;
+      if (active()) {
         e.stopImmediatePropagation();
         e.preventDefault();
+        return;
+      }
+      if (swallowEnter) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        swallowEnter = false;
       }
     },
     true

@@ -35,6 +35,7 @@ PROVIDER_API_KEY=sk-or-... node server.js
 | `POST /v1/videos` | Submit async video job → `{id, status, polling_url, media_token}` (key or free trial) |
 | `GET /v1/videos/:id` | Poll job status until `completed` |
 | `GET /v1/videos/:id/content` | Download the generated MP4 |
+| `POST /v1/analyze` | Vision chat — `{prompt, images, vendor}` → `{reply, model}` (key or free trial) |
 | `GET /health` | Liveness check (`minting: enabled/disabled`) |
 
 **Browser key page:** the site serves `keys/index.html` at `/keys/` — paste
