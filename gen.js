@@ -20,6 +20,8 @@
 (function () {
   'use strict';
 
+  console.log('[orbit] gen.js v11 active — chat intent + image analysis');
+
   var LS_KEY = 'orbit_user_key';
   var LS_BASE = 'orbit_api_base';
   var LS_MEDIA = 'orbit_media_token'; // 24h poll token from anonymous trials
