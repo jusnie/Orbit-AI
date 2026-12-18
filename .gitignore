@@ -1,0 +1,2 @@
+# API key store — hashed keys, never commit
+gateway/keys.json

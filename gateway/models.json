@@ -1,0 +1,15 @@
+{
+  "default": "orbit",
+  "models": [
+    { "id": "orbit", "name": "Orbit (auto)", "upstream": "google/gemini-2.5-flash", "description": "Fast default model" },
+    { "id": "orbit/claude", "name": "Claude Sonnet", "upstream": "anthropic/claude-sonnet-4", "description": "Anthropic Claude" },
+    { "id": "orbit/gemini", "name": "Gemini Pro", "upstream": "google/gemini-2.5-pro", "description": "Google Gemini" },
+    { "id": "orbit/deepseek", "name": "DeepSeek", "upstream": "deepseek/deepseek-chat", "description": "DeepSeek V3" },
+    { "id": "orbit/llama", "name": "Llama", "upstream": "meta-llama/llama-3.3-70b-instruct", "description": "Meta Llama" },
+    { "id": "orbit/qwen", "name": "Qwen", "upstream": "qwen/qwen3-235b-a22b", "description": "Alibaba Qwen" },
+    { "id": "orbit/mistral", "name": "Mistral", "upstream": "mistralai/mistral-large-2411", "description": "Mistral Large" },
+    { "id": "orbit/kimi", "name": "Kimi", "upstream": "moonshotai/kimi-k2", "description": "Moonshot Kimi" },
+    { "id": "orbit/gemma", "name": "Gemma", "upstream": "google/gemma-3-27b-it", "description": "Google Gemma" },
+    { "id": "orbit/openai", "name": "GPT", "upstream": "openai/gpt-4.1", "description": "OpenAI GPT" }
+  ]
+}

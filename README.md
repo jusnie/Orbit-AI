@@ -9,6 +9,41 @@
 - `index.html` — the website: the complete OrbitAi web app as a single self-contained HTML file (inlined CSS/JS, favicon included). This is what the Vercel deployment serves.
 - `IORBIT/` — files from the Android app archive the site was built from. The original web app lives at `IORBIT/assets/www/index.html`; `IORBIT/assets/app_config.json` and `IORBIT/assets/app_icon.png` hold the app config and icon.
 
+## ⚙️ Codex settings (use your models from Codex)
+
+`gateway/` is a zero-dependency **OpenAI-compatible API gateway**: users get an
+`sk-orbit-…` key, paste two settings into Codex, and your full model list
+(`orbit`, `orbit/claude`, `orbit/gemini`, …) shows up — with per-key auth,
+rate limits, and streaming.
+
+**Run it:**
+
+```bash
+cd gateway
+PROVIDER_API_KEY=sk-or-... node server.js     # provider = OpenRouter by default
+node keys.js create my-laptop                  # mint a user key
+```
+
+**Settings the user pastes into `~/.codex/config.toml`:**
+
+```toml
+model = "orbit"
+model_provider = "orbit"
+
+[model_providers.orbit]
+name = "OrbitAi"
+base_url = "http://localhost:8787/v1"   # hosted URL once deployed
+env_key = "ORBIT_API_KEY"
+wire_api = "chat"
+```
+
+```bash
+export ORBIT_API_KEY=sk-orbit-...        # from: node keys.js create
+codex
+```
+
+Full docs: [`gateway/README.md`](gateway/README.md).
+
 ## Local preview
 
 ```bash
