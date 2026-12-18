@@ -33,6 +33,13 @@ const PROVIDER_BASE_URL = String(
   process.env.PROVIDER_BASE_URL || 'https://openrouter.ai/api/v1'
 ).replace(/\/+$/, '');
 const PROVIDER_API_KEY = process.env.PROVIDER_API_KEY || '';
+// Optional chat lane: the site's own chat backend (OpenAI-compatible — e.g. the
+// Groq endpoint the website itself falls back to). When set, /v1/chat/completions
+// and vendor-model resolution use it; media/analyze stay on PROVIDER_*.
+const CHAT_BASE_URL = String(process.env.CHAT_BASE_URL || '').replace(/\/+$/, '');
+const CHAT_API_KEY = process.env.CHAT_API_KEY || '';
+const chatBase = () => CHAT_BASE_URL || PROVIDER_BASE_URL;
+const chatKey = () => CHAT_API_KEY || PROVIDER_API_KEY;
 const KEYS_FILE = process.env.KEYS_FILE || path.join(__dirname, 'keys.json');
 const DEFAULT_RPM = Math.max(1, Number(process.env.RATE_LIMIT_RPM || 30));
 const KEY_SIGNING_SECRET = process.env.KEY_SIGNING_SECRET || '';
@@ -200,19 +207,36 @@ function handleModels(res) {
 
 /* ---- vendor -> live chat upstream (site-picker aliases, models.json) ---- */
 const VENDOR_CHAT_KWS = {
-  openai: { kw: ['openai/'], fb: 'openai/gpt-4.1' },
-  anthropic: { kw: ['anthropic/claude'], fb: 'anthropic/claude-sonnet-4' },
-  google: { kw: ['google/gemini'], fb: 'google/gemini-2.5-flash' },
-  gemma: { kw: ['google/gemma'], fb: 'google/gemma-3-27b-it' },
-  xai: { kw: ['x-ai/', 'xai/'], fb: 'x-ai/grok-4' },
-  meta: { kw: ['meta-llama/', 'meta/'], fb: 'meta-llama/llama-3.3-70b-instruct' },
-  mistral: { kw: ['mistralai/', 'mistral/'], fb: 'mistralai/mistral-large-2411' },
-  deepseek: { kw: ['deepseek/'], fb: 'deepseek/deepseek-chat' },
-  qwen: { kw: ['qwen/'], fb: 'qwen/qwen3-235b-a22b' },
-  moonshot: { kw: ['moonshotai/', 'kimi'], fb: 'moonshotai/kimi-k2' },
-  zhipu: { kw: ['z-ai/', 'zhipu/', 'glm-'], fb: 'z-ai/glm-4.5' },
-  auto: { kw: ['google/gemini'], fb: 'google/gemini-2.5-flash' },
+  openai: { kw: ['openai/'] },
+  anthropic: { kw: ['anthropic/claude'] },
+  google: { kw: ['google/gemini'] },
+  gemma: { kw: ['google/gemma', 'gemma'] },
+  xai: { kw: ['x-ai/', 'xai/'] },
+  meta: { kw: ['meta-llama/', 'meta/'] },
+  mistral: { kw: ['mistralai/', 'mistral/'] },
+  deepseek: { kw: ['deepseek/'] },
+  qwen: { kw: ['qwen/'] },
+  moonshot: { kw: ['moonshotai/', 'kimi'] },
+  zhipu: { kw: ['z-ai/', 'zhipu/', 'glm-'] },
+  auto: { kw: ['google/gemini'] },
 };
+// Used only when the live catalog can't be fetched — per lane, since the
+// two lanes host different ids. Chat lane: the website's known-good Groq ids.
+const FB_PROVIDER = {
+  openai: 'openai/gpt-4.1',
+  anthropic: 'anthropic/claude-sonnet-4',
+  google: 'google/gemini-2.5-flash',
+  gemma: 'google/gemma-3-27b-it',
+  xai: 'x-ai/grok-4',
+  meta: 'meta-llama/llama-3.3-70b-instruct',
+  mistral: 'mistralai/mistral-large-2411',
+  deepseek: 'deepseek/deepseek-chat',
+  qwen: 'qwen/qwen3-235b-a22b',
+  moonshot: 'moonshotai/kimi-k2',
+  zhipu: 'z-ai/glm-4.5',
+  auto: 'google/gemini-2.5-flash',
+};
+const FB_CHAT_UNIVERSAL = 'qwen/qwen3.8-27b'; // verified live on the site's Groq lane
 
 // Provider's live /models catalog (text-output models only), cached 6h —
 // vendor aliases resolve against it so they never point at dead slugs.
@@ -222,8 +246,8 @@ async function liveChatIds() {
   if (chatCatalog && Date.now() - chatCatalog.at < 6 * 60 * 60 * 1000) return chatCatalog.ids;
   const empty = [];
   try {
-    const r = await fetch(`${PROVIDER_BASE_URL}/models`, {
-      headers: PROVIDER_API_KEY ? { authorization: `Bearer ${PROVIDER_API_KEY}` } : {},
+    const r = await fetch(`${chatBase()}/models`, {
+      headers: chatKey() ? { authorization: `Bearer ${chatKey()}` } : {},
     });
     if (!r.ok) throw new Error(`catalog HTTP ${r.status}`);
     const j = await r.json();
@@ -249,7 +273,8 @@ async function resolveVendorUpstream(vendor) {
     const hit = ids.find((id) => id.toLowerCase().includes(k));
     if (hit) return hit;
   }
-  return spec.fb;
+  if (CHAT_BASE_URL) return FB_CHAT_UNIVERSAL; // chat lane: site-style catch-all (open model)
+  return FB_PROVIDER[vendor] || FB_PROVIDER.auto;
 }
 
 async function handleChat(req, res) {
@@ -268,31 +293,32 @@ async function handleChat(req, res) {
 
   const requestedModel = typeof body.model === 'string' && body.model ? body.model : DEFAULT_MODEL;
   const entry = modelMap.get(requestedModel);
+  const chatLane = !!CHAT_BASE_URL;
   let upstreamModel;
-  if (entry && entry.upstream) {
-    upstreamModel = entry.upstream; // static upstream (classic aliases)
+  if (entry && entry.upstream && !chatLane) {
+    upstreamModel = entry.upstream; // static upstream (classic aliases, OpenRouter lane)
   } else if (entry) {
-    upstreamModel = await resolveVendorUpstream(entry.vendor || 'auto'); // site-picker alias -> live catalog
+    upstreamModel = await resolveVendorUpstream(entry.vendor || 'auto'); // vendor -> live catalog of the active lane
   } else {
     upstreamModel = requestedModel; // passthrough: caller named a provider id directly
   }
   const payload = { ...body, model: upstreamModel };
 
-  if (!PROVIDER_API_KEY) {
+  if (!chatKey()) {
     return apiError(
       res,
       503,
-      "Server has no PROVIDER_API_KEY configured. Set it in the environment (or your host's secret settings).",
+      "Server has no provider key configured. Set PROVIDER_API_KEY (and optionally CHAT_BASE_URL/CHAT_API_KEY) in the environment (or your host's secret settings).",
       'server_error'
     );
   }
 
   let up;
   try {
-    up = await fetch(`${PROVIDER_BASE_URL}/chat/completions`, {
+    up = await fetch(`${chatBase()}/chat/completions`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${PROVIDER_API_KEY}`,
+        authorization: `Bearer ${chatKey()}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify(payload),
@@ -795,6 +821,11 @@ function handler(req, res) {
         }
       };
       await probe('upModels', `${PROVIDER_BASE_URL}/models`, { headers: authH });
+      if (CHAT_BASE_URL) {
+        await probe('upChatModels', `${chatBase()}/models`, {
+          headers: chatKey() ? { authorization: `Bearer ${chatKey()}` } : {},
+        });
+      }
       await probe('upImagesModels', `${PROVIDER_BASE_URL}/images/models`, { headers: authH });
       await probe(
         'upImagesPostFree400',
@@ -828,6 +859,8 @@ function handler(req, res) {
         ok: true,
         provider: PROVIDER_BASE_URL,
         providerKey: PROVIDER_API_KEY ? 'set' : 'missing',
+        chatBase: CHAT_BASE_URL || null,
+        chatKey: CHAT_BASE_URL ? (CHAT_API_KEY ? 'set' : 'missing') : 'off',
         models: MODELS.length,
         minting: KEY_ADMIN_TOKEN && KEY_SIGNING_SECRET ? 'enabled' : 'disabled',
         mediaFreePerDay: MEDIA_FREE_PER_DAY,

@@ -63,6 +63,8 @@ Rate limit: `RATE_LIMIT_RPM` per key (default 30/min).
 |---|---|---|
 | `PROVIDER_BASE_URL` | `https://openrouter.ai/api/v1` | Any OpenAI-compatible upstream |
 | `PROVIDER_API_KEY` | — (required) | Your provider key (server-side secret) |
+| `CHAT_BASE_URL` | *(unset = provider)* | Optional **chat lane**: the site's own chat backend (e.g. `https://api.groq.com/openai/v1`). When set, `/v1/chat/completions` + model resolution use it; media/analyze stay on `PROVIDER_*` |
+| `CHAT_API_KEY` | *(unset = provider key)* | Key for the chat lane |
 | `PORT` | `8787` | Gateway port |
 | `RATE_LIMIT_RPM` | `30` | Requests/minute/key |
 | `MEDIA_FREE_PER_DAY` | `2` | Anonymous image/video trials per IP per day (0 = key required). Failed generations (upstream 4xx/5xx, e.g. 402 insufficient credits) are **refunded** — failures never eat the quota; our own validation 400s run before the guard and never consume it |
