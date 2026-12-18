@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  console.log('[orbit] gen.js v11 active — chat intent + image analysis');
+  console.log('[orbit] gen.js v12 active — chat intent + image analysis');
 
   var LS_KEY = 'orbit_user_key';
   var LS_BASE = 'orbit_api_base';
@@ -548,18 +548,33 @@
       )
         return null;
     }
+    // Never hijack text-output requests ("create a python script",
+    // "generate dinosaur facts") unless they also name a visual.
+    var TEXT_NOUNS = /\b(?:story|stories|poem|poems|essay|script|scripts|code|program|programs|app|song|lyrics|plot|novel|article|blog|email|reply|response|answer|list|plan|outline|summary|report|document|tutorial|guide|recipe|steps|facts|question|quiz)\b/i;
+    var VISUAL_HINT = /\b(?:image|images|picture|photo|art|sprite|voxel|wallpaper|logo|poster|illustration|drawing|portrait|thumbnail|icon|avatar|meme|sketch|texture|scene)\b/i;
+    if (TEXT_NOUNS.test(t) && !VISUAL_HINT.test(t)) return null;
+
     var verb = '(?:generate|create|make|draw|design|render|paint|produce|want|give me|show me)';
-    var vid = new RegExp(
-      verb + '[^.!?\\n]{0,60}(?:video|videos|clip|clips|animation|movie|reel|footage)',
-      'i'
-    );
-    var img = new RegExp(
-      verb +
-        '[^.!?\\n]{0,60}(?:image|images|picture|pictures|photo|photos|pic|pics|art|artwork|wallpaper|logo|poster|illustration|drawing|avatar|banner|meme)',
-      'i'
-    );
-    if (vid.test(t) || /\b(?:text[ -]to[ -]video|t2v|sora)\b/i.test(t)) return 'video';
+    var IMG_NOUN =
+      '(?:image|images|picture|pictures|photo|photos|pic|pics|art|artwork|wallpaper|logo|poster|illustration|drawing|avatar|icon|banner|meme|sprite|sprites|voxel|voxels|texture|textures|sketch|sketches|portrait|scene|scenes|sticker|stickers|thumbnail|thumbnails|fanart|fan art|concept art|emblem)';
+    var VID_NOUN = '(?:video|videos|clip|clips|animation|animations|movie|reel|footage)';
+    var img = new RegExp(verb + '[^.!?\\n]{0,60}' + IMG_NOUN, 'i');
+    var vid = new RegExp(verb + '[^.!?\\n]{0,60}' + VID_NOUN, 'i');
     if (img.test(t) || /\b(?:text[ -]to[ -]image|txt2img|dall[ -]?e)\b/i.test(t)) return 'image';
+    if (vid.test(t) || /\b(?:text[ -]to[ -]video|t2v|sora)\b/i.test(t)) return 'video';
+    // "sketch a dragon" / "draw me a castle" — visual verb + article
+    if (/\b(?:draw|render|sketch|animate)\s+(?:me\s+)?(?:a|an|the|some|my)\b/i.test(t)) {
+      return 'image';
+    }
+    // "generate a voxel dinosaur" — generation verb + article + visual subject
+    var SUBJECT =
+      '(?:dinosaur|dino|dragon|creature|monster|beast|robot|mecha|landscape|skyline|castle|warrior|knight|samurai|pirate|animal|demon|zombie|alien|spaceship|sunset|mountain)';
+    var subj = new RegExp(
+      '\\b(?:generate|create|make|draw|design|render|paint)\\b[^.!?\\n]{0,40}\\b(?:a|an|the|my|some)\\s+' +
+        SUBJECT,
+      'i'
+    );
+    if (subj.test(t)) return 'image';
     return null;
   }
 
