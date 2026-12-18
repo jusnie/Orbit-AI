@@ -729,6 +729,9 @@ function handler(req, res) {
           body: '{}', // our own validation error (missing prompt) — proves the user's exact route
         }
       );
+      await probe('selfV1Models', `${proto}://${host}/api/v1/models`, {
+        headers: rawKey ? { authorization: `Bearer ${rawKey}` } : {},
+      });
       return sendJSON(res, 200, {
         ok: true,
         provider: PROVIDER_BASE_URL,
