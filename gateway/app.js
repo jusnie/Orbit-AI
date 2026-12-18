@@ -326,6 +326,16 @@ function takeTrial(req) {
   return true;
 }
 
+/** Give a consumed trial back when the generation failed upstream
+ *  (e.g. 402 insufficient credits) — failures must not eat the free quota. */
+function refundTrial(req) {
+  if (!MEDIA_FREE_PER_DAY || !KEY_SIGNING_SECRET) return;
+  const day = new Date().toISOString().slice(0, 10);
+  const k = `${clientIp(req)}|${day}`;
+  const n = trials.get(k) || 0;
+  if (n > 0) trials.set(k, n - 1);
+}
+
 /** Signed 24h token handed to anonymous callers so they can poll/download
  *  the video they just paid a trial for (never authorises NEW generations). */
 function issueMediaToken() {
@@ -353,13 +363,14 @@ function verifyMediaToken(raw) {
   }
 }
 
-/** Generation POSTs: a valid sk-orbit key OR a fresh anonymous trial. */
+/** Generation POSTs: a valid sk-orbit key OR a fresh anonymous trial.
+ *  Returns 'key' | 'trial' | false so callers can refund failed trials. */
 function guardMediaSubmit(req, res) {
   const auth = checkAuth(req);
-  if (!auth.status) return true; // valid key (rate-limited inside checkAuth)
+  if (!auth.status) return 'key'; // valid key (rate-limited inside checkAuth)
   const missing = auth.status === 401 && /^Missing API key/.test(auth.message);
   if (missing) {
-    if (takeTrial(req)) return true;
+    if (takeTrial(req)) return 'trial';
     apiError(
       res,
       401,
@@ -398,11 +409,13 @@ async function proxyJSON(req, res, upstreamPath, init) {
   try {
     up = await fetch(`${PROVIDER_BASE_URL}${upstreamPath}`, init);
   } catch (e) {
-    return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+    apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+    return 502; // 5xx — callers refund trials on any upstream failure
   }
   const text = await up.text();
   res.writeHead(up.status, { 'content-type': 'application/json; charset=utf-8' });
-  return res.end(text);
+  res.end(text);
+  return up.status; // callers refund trials on upstream 4xx/5xx
 }
 
 /** GET /v1/images/models | GET /v1/videos/models — public (no cost, no key). */
@@ -415,8 +428,7 @@ async function handleMediaModels(req, res, kind) {
 
 /** POST /v1/images and POST /v1/images/generations (sync text-to-image) */
 async function handleImageGen(req, res) {
-  if (!guardMediaSubmit(req, res)) return;
-  if (!guardProvider(res)) return;
+  // validate BEFORE taking a trial — our own 400s must not burn quota
   let body;
   try {
     body = JSON.parse((await readBody(req)).toString('utf8'));
@@ -429,11 +441,15 @@ async function handleImageGen(req, res) {
   if (typeof body.model !== 'string' || !body.model) {
     return apiError(res, 400, '"model" is required. List options via GET /v1/images/models.');
   }
-  return proxyJSON(req, res, '/images', {
+  if (!guardProvider(res)) return;
+  const auth = guardMediaSubmit(req, res);
+  if (!auth) return;
+  const status = await proxyJSON(req, res, '/images', {
     method: 'POST',
     headers: { authorization: `Bearer ${PROVIDER_API_KEY}`, 'content-type': 'application/json' },
     body: JSON.stringify(body),
   });
+  if (auth === 'trial' && status >= 400) refundTrial(req);
 }
 
 /** Point polling_url at *our* route so the provider key never leaves the server. */
@@ -452,8 +468,7 @@ function rewritePollingUrl(text, id) {
 
 /** POST /v1/videos — submit an async video job (returns immediately). */
 async function handleVideoSubmit(req, res) {
-  if (!guardMediaSubmit(req, res)) return;
-  if (!guardProvider(res)) return;
+  // validate BEFORE taking a trial — our own 400s must not burn quota
   let body;
   try {
     body = JSON.parse((await readBody(req)).toString('utf8'));
@@ -466,6 +481,9 @@ async function handleVideoSubmit(req, res) {
   if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
     return apiError(res, 400, '"prompt" is required.');
   }
+  if (!guardProvider(res)) return;
+  const auth = guardMediaSubmit(req, res);
+  if (!auth) return;
   let up;
   try {
     up = await fetch(`${PROVIDER_BASE_URL}/videos`, {
@@ -474,8 +492,10 @@ async function handleVideoSubmit(req, res) {
       body: JSON.stringify(body),
     });
   } catch (e) {
+    if (auth === 'trial') refundTrial(req);
     return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
   }
+  if (auth === 'trial' && up.status >= 400) refundTrial(req);
   const text = await up.text();
   // hand anonymous callers a poll token (safe: only authorises GET /videos/:id)
   let out = rewritePollingUrl(text, body.model);
@@ -602,8 +622,7 @@ async function resolveVisionModel(vendor) {
 
 /** POST /v1/analyze — image understanding. {prompt, images:[dataUrl], vendor} */
 async function handleAnalyze(req, res) {
-  if (!guardMediaSubmit(req, res)) return; // free daily trial OR sk-orbit key
-  if (!guardProvider(res)) return;
+  // validate BEFORE taking a trial — our own 400s must not burn quota
   let body;
   try {
     body = JSON.parse((await readBody(req)).toString('utf8'));
@@ -623,6 +642,9 @@ async function handleAnalyze(req, res) {
       );
     }
   }
+  if (!guardProvider(res)) return;
+  const auth = guardMediaSubmit(req, res); // free daily trial OR sk-orbit key
+  if (!auth) return;
   const prompt =
     typeof body.prompt === 'string' && body.prompt.trim()
       ? body.prompt
@@ -644,8 +666,10 @@ async function handleAnalyze(req, res) {
       }),
     });
   } catch (e) {
+    if (auth === 'trial') refundTrial(req);
     return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
   }
+  if (auth === 'trial' && up.status >= 400) refundTrial(req);
   const text = await up.text();
   if (!up.ok) {
     res.writeHead(up.status, { 'content-type': 'application/json; charset=utf-8' });
