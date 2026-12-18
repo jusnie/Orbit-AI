@@ -1,12 +1,18 @@
 /**
  * OrbitAi media studio — adds Image / Video mode buttons to the TOP of the
- * type bar (footer .bar) of the OrbitAi chat UI.
+ * type bar (footer .bar) of the OrbitAi chat UI (SVG icons, no emoji).
  *
  * - Chat mode (default) is untouched: the app's own send pipeline runs.
  * - Image / Video mode: Enter or the send button is intercepted (capture phase)
  *   and the prompt is sent to the OrbitAi gateway instead:
  *       POST {base}/images/generations   (sync, returns image)
  *       POST {base}/videos  ->  poll GET {base}/videos/:id  ->  content bytes
+ * - The generation model is the one picked in the SITE'S OWN model picker
+ *   (#modelBtn span.fn — the 47-model list): the vendor is mapped to its
+ *   media engine on the provider (GPT -> GPT-Image, Gemini -> image/Veo,
+ *   Grok -> Grok Imagine, Qwen -> Qwen Image, default -> Seedream/Seedance).
+ *   Models that cannot render (Claude, DeepSeek, ...) fall back to the house
+ *   engine and the caption says so.
  * - Auth: the visitor's own sk-orbit key (minted at /keys/), stored in
  *   localStorage under orbit_user_key. The provider key never reaches the browser.
  * - Base URL: localStorage orbit_api_base (shared with /keys/) or same-origin /api/v1.
@@ -16,8 +22,6 @@
 
   var LS_KEY = 'orbit_user_key';
   var LS_BASE = 'orbit_api_base';
-  var IMG_FB = ['bytedance-seed/seedream-4.5', 'black-forest-labs/flux.2-klein-4b'];
-  var VID_FB = ['bytedance-seed/seedance-2', 'google/veo-3.1', 'minimax/hailuo-3'];
   var mode = 'chat';
   var busy = false;
   var pending = null; // prompt waiting for a key
@@ -38,18 +42,30 @@
     });
   }
 
+  /* ---------- SVG icons (site style: stroke=currentColor, round caps) ---------- */
+  var ICON = {
+    chat:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    image:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>',
+    video:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="14" height="14" rx="2"/><path d="m16 9 6-3v12l-6-3"/></svg>',
+    alert:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>',
+  };
+
   /* ---------- inject styles ---------- */
   var css = document.createElement('style');
   css.textContent = [
     '.genrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 8px}',
-    '.gb{border:1px solid var(--line);background:none;color:var(--mut);border-radius:99px;padding:4px 13px;',
-    "font:500 13px 'Geist',system-ui,sans-serif;cursor:pointer;line-height:1.45;transition:background .2s,color .2s,border-color .2s}",
+    '.gb{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:none;color:var(--mut);',
+    'border-radius:99px;padding:4px 13px;font:500 13px \'Geist\',system-ui,sans-serif;cursor:pointer;',
+    'line-height:1.45;transition:background .2s,color .2s,border-color .2s}',
+    '.gb svg{flex:none;width:14px;height:14px}',
     '.gb:hover{color:var(--fg);border-color:var(--mut)}',
     '.gb.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}',
-    '#genModel{margin-left:auto;border:1px solid var(--line);background:var(--card);color:var(--fg);',
-    "border-radius:99px;padding:5px 10px;font:500 12.5px 'Geist',system-ui,sans-serif;outline:none;max-width:54%;cursor:pointer}",
-    '#genModel[hidden]{display:none}',
     '.gstatus{color:var(--mut);font-size:14.5px}',
+    '.gstatus svg{vertical-align:-3px;margin-right:4px}',
     '.gerr{color:#ff6b6b}',
     '.gmedia{display:block;max-width:100%;border-radius:16px;margin-top:6px;border:1px solid var(--line)}',
     '.gcap{font-size:12px;color:var(--mut);margin-top:6px}',
@@ -103,7 +119,7 @@
         var p = pending; // grab BEFORE closeKeyModal() clears it
         pending = null;
         closeKeyModal();
-        if (mode !== 'chat') loadModels(kindOf(mode)); // refresh list now that we can authenticate
+        if (mode !== 'chat') ensureEngines(kindOf(mode)).catch(function () {});
         if (p) runGeneration(p);
       });
       modal.querySelector('#genKi').addEventListener('keydown', function (e) {
@@ -133,14 +149,9 @@
   var row = document.createElement('div');
   row.className = 'genrow';
   row.innerHTML =
-    '<button type="button" class="gb on" data-m="chat">💬 Chat</button>' +
-    '<button type="button" class="gb" data-m="image">🖼 Image</button>' +
-    '<button type="button" class="gb" data-m="video">🎥 Video</button>';
-  var sel = document.createElement('select');
-  sel.id = 'genModel';
-  sel.hidden = true;
-  sel.setAttribute('aria-label', 'Generation model');
-  row.appendChild(sel);
+    '<button type="button" class="gb on" data-m="chat">' + ICON.chat + 'Chat</button>' +
+    '<button type="button" class="gb" data-m="image">' + ICON.image + 'Image</button>' +
+    '<button type="button" class="gb" data-m="video">' + ICON.video + 'Video</button>';
   bar.insertBefore(row, bar.firstChild);
 
   var btns = row.querySelectorAll('.gb');
@@ -158,8 +169,7 @@
     mode = m;
     for (var i = 0; i < btns.length; i++) btns[i].classList.toggle('on', btns[i].dataset.m === m);
     if (inp) inp.placeholder = PLACEHOLDERS[m] || PLACEHOLDERS.chat;
-    sel.hidden = m === 'chat';
-    if (m !== 'chat') loadModels(kindOf(m));
+    if (m !== 'chat') ensureEngines(kindOf(m)).catch(function () {}); // warm the engine list
   }
 
   for (var i = 0; i < btns.length; i++) {
@@ -171,45 +181,98 @@
     })(btns[i]);
   }
 
-  /* ---------- model lists ---------- */
-  var loadedFor = '';
-  function fillSelect(ids, preferred) {
-    sel.innerHTML = '';
-    for (var j = 0; j < ids.length; j++) {
-      var o = document.createElement('option');
-      o.value = ids[j];
-      o.textContent = ids[j];
-      sel.appendChild(o);
-    }
-    if (preferred && ids.indexOf(preferred) !== -1) sel.value = preferred;
+  /* ---------- the site's chosen model (#modelBtn span.fn) ---------- */
+  function siteModelName() {
+    var b = document.getElementById('modelBtn');
+    if (!b) return 'OrbitAi';
+    var s = b.querySelector('span.fn') || b.querySelector('span');
+    var t = s ? (s.textContent || '').trim() : '';
+    return t || 'OrbitAi';
   }
-  function loadModels(kind) {
-    if (loadedFor === kind + ':' + key()) return; // already loaded for this mode+key
-    loadedFor = kind + ':' + key();
-    var fb = kind === 'images' ? IMG_FB : VID_FB;
-    fillSelect(fb, null);
-    if (!key()) return; // unauthenticated: keep the curated fallback list
-    fetch(apiBase() + '/' + kind + '/models', { headers: { authorization: 'Bearer ' + key() } })
+
+  /* ---------- media engines: vendor -> provider model slug ---------- */
+  var VENDORS = [
+    { re: /gpt|openai/i, v: 'openai' },
+    { re: /claude|anthropic/i, v: 'anthropic' },
+    { re: /gemini|google|gemma/i, v: 'google' },
+    { re: /grok|x\.?\s?ai/i, v: 'xai' },
+    { re: /qwen/i, v: 'qwen' },
+    {
+      re: /deepseek|kimi|moonshot|glm|z\.?\s?ai|zhipu|mistral|ministral|meta|llama|muse/i,
+      v: 'other',
+    },
+  ];
+  var KW = {
+    images: {
+      openai: ['gpt-image', 'dall-e'],
+      google: ['gemini', 'imagen'],
+      xai: ['grok'],
+      qwen: ['qwen'],
+      house: ['seedream'],
+    },
+    videos: { google: ['veo'], xai: ['grok'], house: ['seedance'] },
+  };
+  var HOUSE = { images: 'bytedance-seed/seedream-4.5', videos: 'bytedance-seed/seedance-2' };
+
+  function vendorOf(name) {
+    for (var i = 0; i < VENDORS.length; i++) if (VENDORS[i].re.test(name)) return VENDORS[i].v;
+    return 'house';
+  }
+  function canRender(v, kind) {
+    if (v === 'house') return true;
+    if (kind === 'images') return v === 'openai' || v === 'google' || v === 'xai' || v === 'qwen';
+    return v === 'google' || v === 'xai';
+  }
+  function matchIn(list, kws) {
+    for (var i = 0; i < list.length; i++) {
+      for (var j = 0; j < kws.length; j++) {
+        if (list[i].indexOf(kws[j]) !== -1) return list[i];
+      }
+    }
+    return '';
+  }
+  function resolveEngine(kind, siteModel, list) {
+    var v = vendorOf(siteModel);
+    var engine = matchIn(list, KW[kind][v] || []) || matchIn(list, KW[kind].house) || HOUSE[kind];
+    var ok = canRender(v, kind);
+    var cap = ok
+      ? 'via ' + engine
+      : siteModel + ' can\u2019t make ' + (kind === 'images' ? 'images' : 'videos') +
+        ' \u2014 using ' + engine.split('/').pop();
+    return { engine: engine, cap: cap };
+  }
+
+  /* ---------- engine lists (cached per kind+key) ---------- */
+  var engCache = {};
+  function ensureEngines(kind) {
+    var k = key();
+    var c = engCache[kind];
+    if (c && c.key === k && c.list && c.list.length) return Promise.resolve(c.list);
+    if (!k) return Promise.resolve([]);
+    return fetch(apiBase() + '/' + kind + '/models', {
+      headers: { authorization: 'Bearer ' + k },
+    })
       .then(function (r) {
         if (r.status === 401) {
           localStorage.removeItem(LS_KEY);
-          loadedFor = '';
-          return null;
+          throw { http: 401, body: '' };
         }
+        if (!r.ok) throw { transient: true };
         return r.json();
       })
       .then(function (j) {
-        if (!j) return;
-        var list = Array.isArray(j) ? j : j.data || j.models || [];
-        var ids = list
+        var list = (Array.isArray(j) ? j : (j && (j.data || j.models)) || [])
           .map(function (m) {
-            return typeof m === 'string' ? m : m.id || m.name;
+            return typeof m === 'string' ? m : m && (m.id || m.name);
           })
           .filter(Boolean);
-        if (ids.length) fillSelect(ids, sel.value || ids[0]);
+        engCache[kind] = { key: k, list: list };
+        return list;
       })
-      .catch(function () {
-        /* offline / gateway down — fallback list already shown */
+      .catch(function (e) {
+        if (e && e.http) throw e; // auth problems propagate
+        engCache[kind] = { key: k, list: [] }; // network hiccup -> curated fallback later
+        return [];
       });
   }
 
@@ -240,121 +303,136 @@
   function scrollDown() {
     window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
   }
-  function who(txt, label) {
+  function who(txt, label, iconSvg) {
     var w = document.createElement('div');
     w.className = 'who';
-    w.textContent = label;
+    if (iconSvg) w.insertAdjacentHTML('beforeend', iconSvg);
+    w.appendChild(document.createTextNode(label));
     txt.appendChild(w);
   }
 
-  /* ---------- the generation flow ---------- */
-  function fail(txt, message) {
-    txt.innerHTML = '';
-    var p = document.createElement('div');
-    p.className = 'gstatus gerr';
-    p.textContent = '⚠ ' + message;
-    txt.appendChild(p);
+  /* ---------- generation flows ---------- */
+  function fail(status, message) {
+    status.className = 'gstatus gerr';
+    status.innerHTML = '';
+    status.insertAdjacentHTML('beforeend', ICON.alert);
+    status.appendChild(document.createTextNode(' ' + message));
     scrollDown();
   }
 
-  function apiFail(status, body, txt) {
-    if (status === 401 || status === 403) {
+  function apiFail(status, http, body) {
+    if (http === 401 || http === 403) {
       localStorage.removeItem(LS_KEY);
-      loadedFor = '';
-      fail(txt, 'API key rejected — add a fresh one to continue.');
+      fail(status, 'API key rejected — add a fresh one to continue.');
       openKeyModal('That key was rejected by the gateway. Paste a valid sk-orbit… key.');
-      return true;
+      return;
     }
-    var msg = 'Request failed (HTTP ' + status + ')';
+    var msg = 'Request failed (HTTP ' + http + ')';
     try {
       var j = JSON.parse(body);
       if (j && j.error && j.error.message) msg = j.error.message;
     } catch (e) {
       /* not JSON */
     }
-    fail(txt, msg);
-    return true;
+    fail(status, msg);
   }
 
-  function runGeneration(prompt) {
-    if (busy) return;
-    var kind = mode; // 'image' | 'video'
-    var model = sel.value;
-    if (!key()) {
-      pending = prompt;
-      openKeyModal();
-      return;
-    }
-    busy = true;
-    addUserBubble(prompt);
-    var txt = addMsg();
-    who(txt, kind === 'image' ? '🎨 Image · ' + model : '🎥 Video · ' + model);
-    var status = document.createElement('div');
-    status.className = 'gstatus';
-    status.textContent = kind === 'image' ? 'Painting your image…' : 'Rolling video… this can take a minute or two.';
-    txt.appendChild(status);
-    scrollDown();
-
-    var done = function () {
-      busy = false;
-    };
-
-    if (kind === 'image') {
-      fetch(apiBase() + '/images/generations', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ model: model, prompt: prompt }),
-      })
-        .then(function (r) {
-          return r.text().then(function (t) {
-            if (!r.ok) throw { http: r.status, body: t };
-            var j = JSON.parse(t);
-            var d = (j.data && j.data[0]) || {};
-            var url = d.url || (d.b64_json ? 'data:image/png;base64,' + d.b64_json : null);
-            if (!url) throw { http: 200, body: t };
-            status.remove();
-            var img = document.createElement('img');
-            img.className = 'gmedia';
-            img.src = url;
-            img.alt = prompt;
-            img.onload = scrollDown;
-            txt.appendChild(img);
-            var cap = document.createElement('div');
-            cap.className = 'gcap';
-            if (d.url) {
-              var a = document.createElement('a');
-              a.href = url;
-              a.target = '_blank';
-              a.rel = 'noopener';
-              a.textContent = '↗ open full size';
-              cap.appendChild(a);
-            }
-            cap.appendChild(document.createTextNode(' · ' + model));
-            txt.appendChild(cap);
-            scrollDown();
-            done();
-          });
-        })
-        .catch(function (e) {
-          if (e && e.http) apiFail(e.http, e.body, txt);
-          else fail(txt, e && e.message ? e.message : String(e));
-          done();
-        });
-      return;
-    }
-
-    /* video: submit -> poll -> download */
-    fetch(apiBase() + '/videos', {
+  function genImage(eng, prompt, txt, status) {
+    return fetch(apiBase() + '/images/generations', {
       method: 'POST',
       headers: authHeaders(),
-      body: JSON.stringify({ model: model, prompt: prompt }),
+      body: JSON.stringify({ model: eng.engine, prompt: prompt }),
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        if (!r.ok) throw { http: r.status, body: t };
+        var j;
+        try {
+          j = JSON.parse(t);
+        } catch (e) {
+          throw { http: 200, body: t };
+        }
+        var d = (j.data && j.data[0]) || {};
+        var url = d.url || (d.b64_json ? 'data:image/png;base64,' + d.b64_json : null);
+        if (!url) throw { http: 200, body: t };
+        status.remove();
+        var img = document.createElement('img');
+        img.className = 'gmedia';
+        img.src = url;
+        img.alt = prompt;
+        img.onload = scrollDown;
+        txt.appendChild(img);
+        var cap = document.createElement('div');
+        cap.className = 'gcap';
+        cap.textContent = eng.cap;
+        if (d.url) {
+          var a = document.createElement('a');
+          a.href = url;
+          a.target = '_blank';
+          a.rel = 'noopener';
+          a.textContent = ' ↗ open full size';
+          cap.appendChild(a);
+        }
+        txt.appendChild(cap);
+        scrollDown();
+      });
+    });
+  }
+
+  function pollVideo(id, status, n) {
+    if (n > 72) return Promise.reject(new Error('Timed out after ~6 minutes.'));
+    return sleep(5000).then(function () {
+      return fetch(apiBase() + '/videos/' + encodeURIComponent(id), {
+        headers: { authorization: 'Bearer ' + key() },
+      }).then(function (r) {
+        return r.text().then(function (t) {
+          if (!r.ok) throw { http: r.status, body: t };
+          var j = JSON.parse(t);
+          if (j.status === 'completed') {
+            var signed = j.urls && j.urls[0];
+            if (signed) return signed;
+            return fetch(apiBase() + '/videos/' + encodeURIComponent(id) + '/content', {
+              headers: { authorization: 'Bearer ' + key() },
+            }).then(function (c) {
+              if (!c.ok) {
+                return c.text().then(function (tt) {
+                  throw { http: c.status, body: tt };
+                });
+              }
+              return c.blob().then(function (b) {
+                return URL.createObjectURL(b);
+              });
+            });
+          }
+          if (j.status === 'failed' || j.status === 'cancelled' || j.status === 'expired') {
+            var m = (j.error && (j.error.message || j.error.code)) || j.status;
+            throw new Error('Video generation ' + j.status + ': ' + m);
+          }
+          var pct = typeof j.progress === 'number' ? ' (' + Math.round(j.progress) + '%)' : '';
+          status.textContent =
+            (j.status === 'in_progress' ? 'Rendering your video' : 'Waiting in queue') + pct + '…';
+          return pollVideo(id, status, n + 1);
+        });
+      });
+    });
+  }
+
+  function genVideo(eng, prompt, txt, status) {
+    return fetch(apiBase() + '/videos', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ model: eng.engine, prompt: prompt }),
     })
       .then(function (r) {
         return r.text().then(function (t) {
           if (!r.ok) throw { http: r.status, body: t };
-          var j = JSON.parse(t);
+          var j;
+          try {
+            j = JSON.parse(t);
+          } catch (e) {
+            throw { http: 200, body: t };
+          }
           if (!j.id) throw { http: 200, body: t };
-          return pollVideo(j.id, status, txt, 0);
+          return pollVideo(j.id, status, 0);
         });
       })
       .then(function (url) {
@@ -371,52 +449,52 @@
         txt.appendChild(vid);
         var cap = document.createElement('div');
         cap.className = 'gcap';
-        cap.textContent = model;
+        cap.textContent = eng.cap;
         txt.appendChild(cap);
         scrollDown();
-        done();
-      })
-      .catch(function (e) {
-        if (e && e.http) apiFail(e.http, e.body, txt);
-        else fail(txt, e && e.message ? e.message : String(e));
-        done();
       });
   }
 
-  function pollVideo(id, status, txt, n) {
-    if (n > 72) return Promise.reject(new Error('Timed out after ~6 minutes.'));
-    return sleep(5000).then(function () {
-      return fetch(apiBase() + '/videos/' + encodeURIComponent(id), {
-        headers: { authorization: 'Bearer ' + key() },
-      }).then(function (r) {
-        return r.text().then(function (t) {
-          if (!r.ok) throw { http: r.status, body: t };
-          var j = JSON.parse(t);
-          if (j.status === 'completed') {
-            var signed = j.urls && j.urls[0];
-            if (signed) return signed;
-            return fetch(apiBase() + '/videos/' + encodeURIComponent(id) + '/content', {
-              headers: { authorization: 'Bearer ' + key() },
-            }).then(function (c) {
-              if (!c.ok) return c.text().then(function (tt) {
-                throw { http: c.status, body: tt };
-              });
-              return c.blob().then(function (b) {
-                return URL.createObjectURL(b);
-              });
-            });
-          }
-          if (j.status === 'failed' || j.status === 'cancelled' || j.status === 'expired') {
-            var m = (j.error && (j.error.message || j.error.code)) || j.status;
-            throw new Error('Video generation ' + j.status + ': ' + m);
-          }
-          var pct = typeof j.progress === 'number' ? ' (' + Math.round(j.progress) + '%)' : '';
-          status.textContent =
-            (j.status === 'in_progress' ? 'Rendering your video' : 'Waiting in queue') + pct + '…';
-          return pollVideo(id, status, txt, n + 1);
-        });
+  function runGeneration(prompt) {
+    if (busy) return;
+    var uiMode = mode; // 'image' | 'video' (labels, icons)
+    var kind = kindOf(mode); // 'images' | 'videos' (gateway resources)
+    if (!key()) {
+      pending = prompt;
+      openKeyModal();
+      return;
+    }
+    busy = true;
+    var done = function () {
+      busy = false;
+    };
+    var siteModel = siteModelName();
+    addUserBubble(prompt);
+    var txt = addMsg();
+    who(
+      txt,
+      (uiMode === 'image' ? 'Image' : 'Video') + ' · ' + siteModel,
+      uiMode === 'image' ? ICON.image : ICON.video
+    );
+    var status = document.createElement('div');
+    status.className = 'gstatus';
+    status.textContent =
+      uiMode === 'image' ? 'Painting your image…' : 'Rolling video… this can take a minute or two.';
+    txt.appendChild(status);
+    scrollDown();
+
+    ensureEngines(kind)
+      .then(function (list) {
+        return resolveEngine(kind, siteModel, list);
+      })
+      .then(function (eng) {
+        return uiMode === 'image' ? genImage(eng, prompt, txt, status) : genVideo(eng, prompt, txt, status);
+      })
+      .then(done, function (e) {
+        if (e && e.http) apiFail(status, e.http, e.body);
+        else fail(status, e && e.message ? e.message : String(e));
+        done();
       });
-    });
   }
 
   /* ---------- intercept Enter / send while a gen mode is active ---------- */
