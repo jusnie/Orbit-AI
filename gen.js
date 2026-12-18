@@ -22,6 +22,7 @@
 
   var LS_KEY = 'orbit_user_key';
   var LS_BASE = 'orbit_api_base';
+  var LS_MEDIA = 'orbit_media_token'; // 24h poll token from anonymous trials
   var mode = 'chat';
   var busy = false;
   var pending = null; // prompt waiting for a key
@@ -33,8 +34,16 @@
   function key() {
     return localStorage.getItem(LS_KEY) || '';
   }
-  function authHeaders() {
-    return { authorization: 'Bearer ' + key(), 'content-type': 'application/json' };
+  function mediaToken() {
+    return localStorage.getItem(LS_MEDIA) || '';
+  }
+  /** Auth for generation/polling: sk-orbit key if we have one, else the
+   *  anonymous media token (polls only — new generations consume server trials). */
+  function mediaHeaders() {
+    var h = { 'content-type': 'application/json' };
+    if (key()) h.authorization = 'Bearer ' + key();
+    else if (mediaToken()) h['x-media-token'] = mediaToken();
+    return h;
   }
   function sleep(ms) {
     return new Promise(function (r) {
@@ -100,8 +109,8 @@
       modal.innerHTML =
         '<div class="gkb" role="dialog" aria-label="Connect API key">' +
         '<h3>Connect your OrbitAi key</h3>' +
-        '<p id="genKm">Image &amp; video generation runs through your gateway. Paste an ' +
-        '<code>sk-orbit-…</code> key — it stays in this browser only.</p>' +
+        '<p id="genKm">Free media trials are used up for today. Paste an ' +
+        '<code>sk-orbit-…</code> key to keep going — it stays in this browser only.</p>' +
         '<input id="genKi" type="password" placeholder="sk-orbit-…" autocomplete="off" spellcheck="false">' +
         '<div class="ga"><button type="button" id="genKc">Cancel</button>' +
         '<button type="button" id="genKs" class="pri">Save &amp; generate</button></div>' +
@@ -248,10 +257,9 @@
     var k = key();
     var c = engCache[kind];
     if (c && c.key === k && c.list && c.list.length) return Promise.resolve(c.list);
-    if (!k) return Promise.resolve([]);
-    return fetch(apiBase() + '/' + kind + '/models', {
-      headers: { authorization: 'Bearer ' + k },
-    })
+    var h = {}; // model lists are public — send the key only if we have one
+    if (k) h.authorization = 'Bearer ' + k;
+    return fetch(apiBase() + '/' + kind + '/models', { headers: h })
       .then(function (r) {
         if (r.status === 401) {
           localStorage.removeItem(LS_KEY);
@@ -321,12 +329,6 @@
   }
 
   function apiFail(status, http, body) {
-    if (http === 401 || http === 403) {
-      localStorage.removeItem(LS_KEY);
-      fail(status, 'API key rejected — add a fresh one to continue.');
-      openKeyModal('That key was rejected by the gateway. Paste a valid sk-orbit… key.');
-      return;
-    }
     var msg = 'Request failed (HTTP ' + http + ')';
     try {
       var j = JSON.parse(body);
@@ -334,13 +336,19 @@
     } catch (e) {
       /* not JSON */
     }
+    if (http === 401 || http === 403) {
+      if (key()) localStorage.removeItem(LS_KEY);
+      fail(status, msg);
+      openKeyModal(msg); // trial exhausted or bad key — server says which
+      return;
+    }
     fail(status, msg);
   }
 
   function genImage(eng, prompt, txt, status) {
     return fetch(apiBase() + '/images/generations', {
       method: 'POST',
-      headers: authHeaders(),
+      headers: mediaHeaders(),
       body: JSON.stringify({ model: eng.engine, prompt: prompt }),
     }).then(function (r) {
       return r.text().then(function (t) {
@@ -382,7 +390,7 @@
     if (n > 72) return Promise.reject(new Error('Timed out after ~6 minutes.'));
     return sleep(5000).then(function () {
       return fetch(apiBase() + '/videos/' + encodeURIComponent(id), {
-        headers: { authorization: 'Bearer ' + key() },
+        headers: mediaHeaders(),
       }).then(function (r) {
         return r.text().then(function (t) {
           if (!r.ok) throw { http: r.status, body: t };
@@ -391,7 +399,7 @@
             var signed = j.urls && j.urls[0];
             if (signed) return signed;
             return fetch(apiBase() + '/videos/' + encodeURIComponent(id) + '/content', {
-              headers: { authorization: 'Bearer ' + key() },
+              headers: mediaHeaders(),
             }).then(function (c) {
               if (!c.ok) {
                 return c.text().then(function (tt) {
@@ -419,7 +427,7 @@
   function genVideo(eng, prompt, txt, status) {
     return fetch(apiBase() + '/videos', {
       method: 'POST',
-      headers: authHeaders(),
+      headers: mediaHeaders(),
       body: JSON.stringify({ model: eng.engine, prompt: prompt }),
     })
       .then(function (r) {
@@ -432,6 +440,7 @@
             throw { http: 200, body: t };
           }
           if (!j.id) throw { http: 200, body: t };
+          if (j.media_token) localStorage.setItem(LS_MEDIA, j.media_token); // poll without a key
           return pollVideo(j.id, status, 0);
         });
       })
@@ -459,11 +468,6 @@
     if (busy) return;
     var uiMode = mode; // 'image' | 'video' (labels, icons)
     var kind = kindOf(mode); // 'images' | 'videos' (gateway resources)
-    if (!key()) {
-      pending = prompt;
-      openKeyModal();
-      return;
-    }
     busy = true;
     var done = function () {
       busy = false;
@@ -491,8 +495,12 @@
         return uiMode === 'image' ? genImage(eng, prompt, txt, status) : genVideo(eng, prompt, txt, status);
       })
       .then(done, function (e) {
-        if (e && e.http) apiFail(status, e.http, e.body);
-        else fail(status, e && e.message ? e.message : String(e));
+        if (e && e.http) {
+          if (e.http === 401 || e.http === 403) pending = prompt; // resume after key save
+          apiFail(status, e.http, e.body);
+        } else {
+          fail(status, e && e.message ? e.message : String(e));
+        }
         done();
       });
   }

@@ -19,6 +19,11 @@
  *   - env/file keys: raw secrets listed in API_KEYS / keys.json (hashed at rest)
  *   - signed keys:   sk-orbit-<payload>.<hmac> — stateless, no storage needed,
  *                    verified with KEY_SIGNING_SECRET, expire after 30 days
+ *
+ * Media generation is chat-style by default: MEDIA_FREE_PER_DAY (default 2)
+ * anonymous trials per IP per UTC day for POST /v1/images and POST /v1/videos.
+ * Video submissions return a 24h `media_token` so the browser can poll and
+ * download without a key. Model lists are public. Keys remain the primary path.
  */
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -32,6 +37,10 @@ const KEYS_FILE = process.env.KEYS_FILE || path.join(__dirname, 'keys.json');
 const DEFAULT_RPM = Math.max(1, Number(process.env.RATE_LIMIT_RPM || 30));
 const KEY_SIGNING_SECRET = process.env.KEY_SIGNING_SECRET || '';
 const KEY_ADMIN_TOKEN = process.env.KEY_ADMIN_TOKEN || '';
+// Anonymous media trials: free image/video generations per IP per UTC day
+// (0 disables — every media request then needs an sk-orbit key). Best-effort
+// per-instance counter; keys/tokens stay the primary auth path.
+const MEDIA_FREE_PER_DAY = Math.max(0, Number(process.env.MEDIA_FREE_PER_DAY ?? 2));
 const BODY_LIMIT = 2_000_000; // 2 MB
 const KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000; // signed keys live 30 days
 
@@ -293,6 +302,84 @@ function guardAuth(req, res) {
   return true;
 }
 
+/* --- anonymous free trials (chat-style: no key for the first few) --- */
+const trials = new Map(); // `${ip}|${YYYY-MM-DD}` -> count (in-memory, per instance)
+
+function clientIp(req) {
+  const xf = String(req.headers['x-forwarded-for'] || '');
+  if (xf) return xf.split(',')[0].trim();
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+function takeTrial(req) {
+  if (!MEDIA_FREE_PER_DAY || !KEY_SIGNING_SECRET) return false;
+  const day = new Date().toISOString().slice(0, 10);
+  if (trials.size > 5000) {
+    for (const k of trials.keys()) if (!k.endsWith(`|${day}`)) trials.delete(k);
+  }
+  const k = `${clientIp(req)}|${day}`;
+  const n = trials.get(k) || 0;
+  if (n >= MEDIA_FREE_PER_DAY) return false;
+  trials.set(k, n + 1);
+  return true;
+}
+
+/** Signed 24h token handed to anonymous callers so they can poll/download
+ *  the video they just paid a trial for (never authorises NEW generations). */
+function issueMediaToken() {
+  if (!KEY_SIGNING_SECRET) return '';
+  const now = Date.now();
+  const p = b64url(
+    JSON.stringify({ v: 1, typ: 'media', iat: now, exp: now + 24 * 60 * 60 * 1000, jti: crypto.randomBytes(6).toString('hex') })
+  );
+  return `mtp-${p}.${b64url(hmac(p))}`;
+}
+
+function verifyMediaToken(raw) {
+  if (!KEY_SIGNING_SECRET || typeof raw !== 'string') return false;
+  const m = /^mtp-([A-Za-z0-9_-]{10,})\.([A-Za-z0-9_-]{10,})$/.exec(raw);
+  if (!m) return false;
+  const expect = b64url(hmac(m[1]));
+  const a = Buffer.from(m[2]);
+  const b = Buffer.from(expect);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const pl = JSON.parse(Buffer.from(m[1], 'base64url').toString('utf8'));
+    return pl.v === 1 && pl.typ === 'media' && Date.now() <= pl.exp;
+  } catch {
+    return false;
+  }
+}
+
+/** Generation POSTs: a valid sk-orbit key OR a fresh anonymous trial. */
+function guardMediaSubmit(req, res) {
+  const auth = checkAuth(req);
+  if (!auth.status) return true; // valid key (rate-limited inside checkAuth)
+  const missing = auth.status === 401 && /^Missing API key/.test(auth.message);
+  if (missing) {
+    if (takeTrial(req)) return true;
+    apiError(
+      res,
+      401,
+      `Free media trial limit reached (${MEDIA_FREE_PER_DAY}/day per IP). ` +
+        'Add an API key to keep going: generate one at /keys/ — or try again tomorrow.',
+      'invalid_request_error'
+    );
+    return false;
+  }
+  apiError(res, auth.status, auth.message, auth.status === 429 ? 'rate_limit_error' : 'invalid_request_error');
+  return false;
+}
+
+/** Polling / downloads: key OR the media token issued with the trial. */
+function guardMediaRead(req, res) {
+  const auth = checkAuth(req);
+  if (!auth.status) return true;
+  if (verifyMediaToken(String(req.headers['x-media-token'] || ''))) return true;
+  apiError(res, auth.status, auth.message, auth.status === 429 ? 'rate_limit_error' : 'invalid_request_error');
+  return false;
+}
+
 function guardProvider(res) {
   if (PROVIDER_API_KEY) return true;
   apiError(
@@ -316,9 +403,8 @@ async function proxyJSON(req, res, upstreamPath, init) {
   return res.end(text);
 }
 
-/** GET /v1/images/models | GET /v1/videos/models */
+/** GET /v1/images/models | GET /v1/videos/models — public (no cost, no key). */
 async function handleMediaModels(req, res, kind) {
-  if (!guardAuth(req, res)) return;
   if (!guardProvider(res)) return;
   return proxyJSON(req, res, `/${kind}/models`, {
     headers: { authorization: `Bearer ${PROVIDER_API_KEY}` },
@@ -327,7 +413,7 @@ async function handleMediaModels(req, res, kind) {
 
 /** POST /v1/images and POST /v1/images/generations (sync text-to-image) */
 async function handleImageGen(req, res) {
-  if (!guardAuth(req, res)) return;
+  if (!guardMediaSubmit(req, res)) return;
   if (!guardProvider(res)) return;
   let body;
   try {
@@ -364,7 +450,7 @@ function rewritePollingUrl(text, id) {
 
 /** POST /v1/videos — submit an async video job (returns immediately). */
 async function handleVideoSubmit(req, res) {
-  if (!guardAuth(req, res)) return;
+  if (!guardMediaSubmit(req, res)) return;
   if (!guardProvider(res)) return;
   let body;
   try {
@@ -389,13 +475,27 @@ async function handleVideoSubmit(req, res) {
     return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
   }
   const text = await up.text();
+  // hand anonymous callers a poll token (safe: only authorises GET /videos/:id)
+  let out = rewritePollingUrl(text, body.model);
+  const token = issueMediaToken();
+  if (token) {
+    try {
+      const o = JSON.parse(out);
+      if (o && typeof o === 'object' && !Array.isArray(o)) {
+        o.media_token = token;
+        out = JSON.stringify(o);
+      }
+    } catch {
+      /* not JSON — pass through */
+    }
+  }
   res.writeHead(up.status, { 'content-type': 'application/json; charset=utf-8' });
-  return res.end(rewritePollingUrl(text, body.model));
+  return res.end(out);
 }
 
 /** GET /v1/videos/:id — poll job status. */
 async function handleVideoPoll(req, res, id) {
-  if (!guardAuth(req, res)) return;
+  if (!guardMediaRead(req, res)) return;
   if (!guardProvider(res)) return;
   let up;
   try {
@@ -412,7 +512,7 @@ async function handleVideoPoll(req, res, id) {
 
 /** GET /v1/videos/:id/content — stream the generated MP4 to the browser. */
 async function handleVideoContent(req, res, id, searchParams) {
-  if (!guardAuth(req, res)) return;
+  if (!guardMediaRead(req, res)) return;
   if (!guardProvider(res)) return;
   const idx = searchParams.get('index');
   const qs = idx ? `?index=${encodeURIComponent(idx)}` : '';
@@ -457,7 +557,7 @@ function handler(req, res) {
   // CORS — lets the /keys/ page (or any local page) call the gateway cross-origin
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
-  res.setHeader('access-control-allow-headers', 'authorization,content-type,x-admin-token');
+  res.setHeader('access-control-allow-headers', 'authorization,content-type,x-admin-token,x-media-token');
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     return res.end();
@@ -474,6 +574,7 @@ function handler(req, res) {
         providerKey: PROVIDER_API_KEY ? 'set' : 'missing',
         models: MODELS.length,
         minting: KEY_ADMIN_TOKEN && KEY_SIGNING_SECRET ? 'enabled' : 'disabled',
+        mediaFreePerDay: MEDIA_FREE_PER_DAY,
       });
     }
     if (route === 'GET /v1/models') {
