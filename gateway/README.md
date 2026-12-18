@@ -65,7 +65,7 @@ Rate limit: `RATE_LIMIT_RPM` per key (default 30/min).
 | `PROVIDER_API_KEY` | — (required) | Your provider key (server-side secret) |
 | `PORT` | `8787` | Gateway port |
 | `RATE_LIMIT_RPM` | `30` | Requests/minute/key |
-| `MEDIA_FREE_PER_DAY` | `2` | Anonymous image/video trials per IP per day (0 = key required) |
+| `MEDIA_FREE_PER_DAY` | `2` | Anonymous image/video trials per IP per day (0 = key required). Failed generations (upstream 4xx/5xx, e.g. 402 insufficient credits) are **refunded** — failures never eat the quota; our own validation 400s run before the guard and never consume it |
 | `KEYS_FILE` | `./keys.json` | Key store location |
 
 ## Codex settings
