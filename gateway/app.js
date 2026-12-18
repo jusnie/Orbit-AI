@@ -240,6 +240,9 @@ const FB_PROVIDER = {
   auto: 'google/gemini-2.5-flash',
 };
 const FB_CHAT_UNIVERSAL = 'qwen/qwen3.8-27b'; // verified live on the site's Groq lane
+// The website's own proven fallback chain — tried when a model is 429'd
+// (Groq's token-per-day limits are per model, so rotation multiplies quota).
+const CHAT_LANE_MODELS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
 
 // Provider's live /models catalog (text-output models only), cached 6h —
 // vendor aliases resolve against it so they never point at dead slugs.
@@ -327,18 +330,39 @@ async function handleChat(req, res) {
     );
   }
 
-  let up;
-  try {
-    up = await fetch(`${chatBase()}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${chatKey()}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-  } catch (e) {
-    return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+  // 429 rotation (chat lane only): Groq's token-per-day caps are per model —
+  // when the resolved model is rate-limited, retry the site's proven chain,
+  // then the rest of the lane's catalog. Non-lane requests keep a single try.
+  const candidates = [upstreamModel];
+  if (CHAT_BASE_URL) {
+    for (const m of [...CHAT_LANE_MODELS, ...(await liveChatIds())]) {
+      if (m && !candidates.includes(m) && candidates.length < 5) candidates.push(m);
+    }
+  }
+
+  let up = null;
+  let last429Text = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const attemptPayload = { ...payload, model: candidates[i] };
+    try {
+      up = await fetch(`${chatBase()}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${chatKey()}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(attemptPayload),
+      });
+    } catch (e) {
+      return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+    }
+    if (up.status !== 429) break;
+    last429Text = await up.text(); // rate-limited — remember it and try the next model
+    up = null;
+  }
+  if (!up) {
+    res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(last429Text || '{"error":{"message":"rate limited","code":"rate_limit_exceeded"}}');
   }
 
   if (!up.ok) {
