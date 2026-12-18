@@ -154,7 +154,7 @@
   }
   function closeKeyModal() {
     if (modal) modal.hidden = true;
-    pending = null;
+    pendingJob = null;
   }
 
   /* ---------- type-bar buttons ---------- */
