@@ -29,6 +29,12 @@ PROVIDER_API_KEY=sk-or-... node server.js
 | `GET /v1/models` | OpenAI-format list of all Orbit models |
 | `POST /v1/chat/completions` | Authenticated passthrough, SSE streaming supported |
 | `POST /v1/keys` | Mint a signed `sk-orbit-…` key (header `x-admin-token`) |
+| `GET /v1/images/models` | Image-generation model list (provider passthrough) |
+| `POST /v1/images` (+ `/generations`) | Text-to-image, sync — returns image URL or base64 |
+| `GET /v1/videos/models` | Video-generation model list (provider passthrough) |
+| `POST /v1/videos` | Submit async video job → `{id, status, polling_url}` |
+| `GET /v1/videos/:id` | Poll job status until `completed` |
+| `GET /v1/videos/:id/content` | Download the generated MP4 |
 | `GET /health` | Liveness check (`minting: enabled/disabled`) |
 
 **Browser key page:** the site serves `keys/index.html` at `/keys/` — paste

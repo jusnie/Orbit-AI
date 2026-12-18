@@ -7,6 +7,12 @@
  *   GET  /v1/models              -> OpenAI-format model list
  *   POST /v1/chat/completions    -> authenticated passthrough (SSE streaming)
  *   POST /v1/keys                -> mint a new sk-orbit-... key (x-admin-token required)
+ *   GET  /v1/images/models       -> image-generation model list (provider passthrough)
+ *   POST /v1/images[/generations]-> text-to-image generation (sync)
+ *   GET  /v1/videos/models       -> video-generation model list (provider passthrough)
+ *   POST /v1/videos              -> submit async video job (returns id + poll path)
+ *   GET  /v1/videos/:id          -> poll video job status
+ *   GET  /v1/videos/:id/content  -> download generated video bytes
  *   GET  /health
  *
  * Keys come in two flavours, both accepted on every request:
@@ -276,6 +282,170 @@ async function handleMint(req, res) {
   return sendJSON(res, 201, { ...minted, base_url_path: '/api/v1' });
 }
 
+/* ---------------- Media generation: OpenRouter /images + /videos ------------ */
+
+function guardAuth(req, res) {
+  const auth = checkAuth(req);
+  if (auth.status) {
+    apiError(res, auth.status, auth.message, auth.status === 429 ? 'rate_limit_error' : 'invalid_request_error');
+    return false;
+  }
+  return true;
+}
+
+function guardProvider(res) {
+  if (PROVIDER_API_KEY) return true;
+  apiError(
+    res,
+    503,
+    "Server has no PROVIDER_API_KEY configured. Set it in the environment (or your host's secret settings).",
+    'server_error'
+  );
+  return false;
+}
+
+async function proxyJSON(req, res, upstreamPath, init) {
+  let up;
+  try {
+    up = await fetch(`${PROVIDER_BASE_URL}${upstreamPath}`, init);
+  } catch (e) {
+    return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+  }
+  const text = await up.text();
+  res.writeHead(up.status, { 'content-type': 'application/json; charset=utf-8' });
+  return res.end(text);
+}
+
+/** GET /v1/images/models | GET /v1/videos/models */
+async function handleMediaModels(req, res, kind) {
+  if (!guardAuth(req, res)) return;
+  if (!guardProvider(res)) return;
+  return proxyJSON(req, res, `/${kind}/models`, {
+    headers: { authorization: `Bearer ${PROVIDER_API_KEY}` },
+  });
+}
+
+/** POST /v1/images and POST /v1/images/generations (sync text-to-image) */
+async function handleImageGen(req, res) {
+  if (!guardAuth(req, res)) return;
+  if (!guardProvider(res)) return;
+  let body;
+  try {
+    body = JSON.parse((await readBody(req)).toString('utf8'));
+  } catch (e) {
+    return apiError(res, e.status || 400, e.message || 'Invalid JSON body');
+  }
+  if (!body || typeof body.prompt !== 'string' || !body.prompt.trim()) {
+    return apiError(res, 400, '"prompt" is required.');
+  }
+  if (typeof body.model !== 'string' || !body.model) {
+    return apiError(res, 400, '"model" is required. List options via GET /v1/images/models.');
+  }
+  return proxyJSON(req, res, '/images', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${PROVIDER_API_KEY}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+/** Point polling_url at *our* route so the provider key never leaves the server. */
+function rewritePollingUrl(text, id) {
+  try {
+    const obj = JSON.parse(text);
+    if (obj && typeof obj === 'object' && !Array.isArray(obj) && obj.id) {
+      obj.polling_url = `/v1/videos/${encodeURIComponent(obj.id)}`;
+      return JSON.stringify(obj);
+    }
+  } catch {
+    /* not JSON — pass through */
+  }
+  return text;
+}
+
+/** POST /v1/videos — submit an async video job (returns immediately). */
+async function handleVideoSubmit(req, res) {
+  if (!guardAuth(req, res)) return;
+  if (!guardProvider(res)) return;
+  let body;
+  try {
+    body = JSON.parse((await readBody(req)).toString('utf8'));
+  } catch (e) {
+    return apiError(res, e.status || 400, e.message || 'Invalid JSON body');
+  }
+  if (!body || typeof body.model !== 'string' || !body.model) {
+    return apiError(res, 400, '"model" is required. List options via GET /v1/videos/models.');
+  }
+  if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
+    return apiError(res, 400, '"prompt" is required.');
+  }
+  let up;
+  try {
+    up = await fetch(`${PROVIDER_BASE_URL}/videos`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${PROVIDER_API_KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+  }
+  const text = await up.text();
+  res.writeHead(up.status, { 'content-type': 'application/json; charset=utf-8' });
+  return res.end(rewritePollingUrl(text, body.model));
+}
+
+/** GET /v1/videos/:id — poll job status. */
+async function handleVideoPoll(req, res, id) {
+  if (!guardAuth(req, res)) return;
+  if (!guardProvider(res)) return;
+  let up;
+  try {
+    up = await fetch(`${PROVIDER_BASE_URL}/videos/${encodeURIComponent(id)}`, {
+      headers: { authorization: `Bearer ${PROVIDER_API_KEY}` },
+    });
+  } catch (e) {
+    return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+  }
+  const text = await up.text();
+  res.writeHead(up.status, { 'content-type': 'application/json; charset=utf-8' });
+  return res.end(rewritePollingUrl(text, id));
+}
+
+/** GET /v1/videos/:id/content — stream the generated MP4 to the browser. */
+async function handleVideoContent(req, res, id, searchParams) {
+  if (!guardAuth(req, res)) return;
+  if (!guardProvider(res)) return;
+  const idx = searchParams.get('index');
+  const qs = idx ? `?index=${encodeURIComponent(idx)}` : '';
+  let up;
+  try {
+    up = await fetch(`${PROVIDER_BASE_URL}/videos/${encodeURIComponent(id)}/content${qs}`, {
+      headers: { authorization: `Bearer ${PROVIDER_API_KEY}` },
+    });
+  } catch (e) {
+    return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+  }
+  if (!up.ok) {
+    const text = await up.text();
+    res.writeHead(up.status, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(text);
+  }
+  const headers = { 'content-type': up.headers.get('content-type') || 'video/mp4' };
+  const len = up.headers.get('content-length');
+  if (len) headers['content-length'] = len;
+  res.writeHead(200, headers);
+  const reader = up.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      res.write(Buffer.from(value));
+    }
+  } catch {
+    /* client went away */
+  }
+  return res.end();
+}
+
 /** Strip the Vercel /api prefix so routes are identical everywhere. */
 function normalizePath(pathname) {
   if (pathname === '/api') return '/';
@@ -315,7 +485,24 @@ function handler(req, res) {
     }
     if (route === 'POST /v1/keys') return handleMint(req, res);
     if (route === 'POST /v1/chat/completions') return handleChat(req, res);
-    return apiError(res, 404, `Unknown route: ${route}. Available: GET /v1/models, POST /v1/chat/completions, POST /v1/keys, GET /health`);
+    if (route === 'GET /v1/images/models') return handleMediaModels(req, res, 'images');
+    if (route === 'POST /v1/images' || route === 'POST /v1/images/generations') return handleImageGen(req, res);
+    if (route === 'GET /v1/videos/models') return handleMediaModels(req, res, 'videos');
+    if (route === 'POST /v1/videos') return handleVideoSubmit(req, res);
+    let m;
+    if ((m = /^GET \/v1\/videos\/([^/]+)\/content$/.exec(route))) {
+      return handleVideoContent(req, res, decodeURIComponent(m[1]), url.searchParams);
+    }
+    if ((m = /^GET \/v1\/videos\/([^/]+)$/.exec(route))) {
+      return handleVideoPoll(req, res, decodeURIComponent(m[1]));
+    }
+    return apiError(
+      res,
+      404,
+      `Unknown route: ${route}. Available: GET /v1/models, POST /v1/chat/completions, POST /v1/keys, ` +
+        'GET /v1/images/models, POST /v1/images, GET /v1/videos/models, POST /v1/videos, ' +
+        'GET /v1/videos/:id, GET /v1/videos/:id/content, GET /health'
+    );
   };
 
   run().catch((e) => {
