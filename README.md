@@ -7,6 +7,7 @@
 ## Structure
 
 - `index.html` — the website: the complete OrbitAi web app as a single self-contained HTML file (inlined CSS/JS, favicon included). This is what the Vercel deployment serves.
+- `gen.js` — **Image & Video studio**: adds 🖼 Image / 🎥 Video buttons to the top of the chat type bar. Prompts go to the gateway (`/v1/images/generations`, `/v1/videos`) with the visitor's own `sk-orbit` key; results render inline as `<img>` / `<video>`. Chat mode is untouched.
 - `IORBIT/` — files from the Android app archive the site was built from. The original web app lives at `IORBIT/assets/www/index.html`; `IORBIT/assets/app_config.json` and `IORBIT/assets/app_icon.png` hold the app config and icon.
 
 ## ⚙️ Codex settings (use your models from Codex)
