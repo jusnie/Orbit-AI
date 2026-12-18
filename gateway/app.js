@@ -198,6 +198,60 @@ function handleModels(res) {
   });
 }
 
+/* ---- vendor -> live chat upstream (site-picker aliases, models.json) ---- */
+const VENDOR_CHAT_KWS = {
+  openai: { kw: ['openai/'], fb: 'openai/gpt-4.1' },
+  anthropic: { kw: ['anthropic/claude'], fb: 'anthropic/claude-sonnet-4' },
+  google: { kw: ['google/gemini'], fb: 'google/gemini-2.5-flash' },
+  gemma: { kw: ['google/gemma'], fb: 'google/gemma-3-27b-it' },
+  xai: { kw: ['x-ai/', 'xai/'], fb: 'x-ai/grok-4' },
+  meta: { kw: ['meta-llama/', 'meta/'], fb: 'meta-llama/llama-3.3-70b-instruct' },
+  mistral: { kw: ['mistralai/', 'mistral/'], fb: 'mistralai/mistral-large-2411' },
+  deepseek: { kw: ['deepseek/'], fb: 'deepseek/deepseek-chat' },
+  qwen: { kw: ['qwen/'], fb: 'qwen/qwen3-235b-a22b' },
+  moonshot: { kw: ['moonshotai/', 'kimi'], fb: 'moonshotai/kimi-k2' },
+  zhipu: { kw: ['z-ai/', 'zhipu/', 'glm-'], fb: 'z-ai/glm-4.5' },
+  auto: { kw: ['google/gemini'], fb: 'google/gemini-2.5-flash' },
+};
+
+// Provider's live /models catalog (text-output models only), cached 6h —
+// vendor aliases resolve against it so they never point at dead slugs.
+let chatCatalog = null; // { ids: [], at }
+
+async function liveChatIds() {
+  if (chatCatalog && Date.now() - chatCatalog.at < 6 * 60 * 60 * 1000) return chatCatalog.ids;
+  const empty = [];
+  try {
+    const r = await fetch(`${PROVIDER_BASE_URL}/models`, {
+      headers: PROVIDER_API_KEY ? { authorization: `Bearer ${PROVIDER_API_KEY}` } : {},
+    });
+    if (!r.ok) throw new Error(`catalog HTTP ${r.status}`);
+    const j = await r.json();
+    const ids = (Array.isArray(j.data) ? j.data : [])
+      .filter((m) => {
+        if (!m || !m.id) return false;
+        const out = m.output_modalities;
+        return !Array.isArray(out) || out.includes('text'); // chat-capable only
+      })
+      .map((m) => m.id);
+    chatCatalog = { ids, at: Date.now() };
+    return ids;
+  } catch {
+    chatCatalog = { ids: empty, at: Date.now() };
+    return empty;
+  }
+}
+
+async function resolveVendorUpstream(vendor) {
+  const spec = VENDOR_CHAT_KWS[vendor] || VENDOR_CHAT_KWS.auto;
+  const ids = await liveChatIds();
+  for (const k of spec.kw) {
+    const hit = ids.find((id) => id.toLowerCase().includes(k));
+    if (hit) return hit;
+  }
+  return spec.fb;
+}
+
 async function handleChat(req, res) {
   const auth = checkAuth(req);
   if (auth.status) {
@@ -214,7 +268,14 @@ async function handleChat(req, res) {
 
   const requestedModel = typeof body.model === 'string' && body.model ? body.model : DEFAULT_MODEL;
   const entry = modelMap.get(requestedModel);
-  const upstreamModel = entry ? entry.upstream : requestedModel;
+  let upstreamModel;
+  if (entry && entry.upstream) {
+    upstreamModel = entry.upstream; // static upstream (classic aliases)
+  } else if (entry) {
+    upstreamModel = await resolveVendorUpstream(entry.vendor || 'auto'); // site-picker alias -> live catalog
+  } else {
+    upstreamModel = requestedModel; // passthrough: caller named a provider id directly
+  }
   const payload = { ...body, model: upstreamModel };
 
   if (!PROVIDER_API_KEY) {
