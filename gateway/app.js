@@ -687,6 +687,48 @@ function handler(req, res) {
 
   const run = async () => {
     if (route === 'GET /health') {
+      // Diagnostics: probe upstream + our own public chain so a broken
+      // layer is visible without server logs (each probe reports status
+      // + the first ~180 chars of the body).
+      const probes = {};
+      const authH = PROVIDER_API_KEY ? { authorization: `Bearer ${PROVIDER_API_KEY}` } : {};
+      const probe = async (name, url, init) => {
+        try {
+          const t0 = Date.now();
+          const r = await fetch(url, init);
+          const text = await r.text();
+          probes[name] = `${r.status} (${Date.now() - t0}ms) ${text.slice(0, 180)}`;
+        } catch (e) {
+          probes[name] = `ERR ${e.message}`;
+        }
+      };
+      await probe('upModels', `${PROVIDER_BASE_URL}/models`, { headers: authH });
+      await probe('upImagesModels', `${PROVIDER_BASE_URL}/images/models`, { headers: authH });
+      await probe(
+        'upImagesPostFree400',
+        `${PROVIDER_BASE_URL}/images`,
+        {
+          method: 'POST',
+          headers: { ...authH, 'content-type': 'application/json' },
+          body: '{}', // validation-rejected upstream: proves the POST endpoint exists at no cost
+        }
+      );
+      const rawKey = String(process.env.API_KEYS || '').split(',')[0].trim();
+      const isLocal = /^(127\.0\.0\.1|localhost)/.test(String(req.headers.host || ''));
+      const proto = isLocal ? 'http' : String(req.headers['x-forwarded-proto'] || 'https');
+      const host = req.headers.host || 'orbit-ai-jusnies-projects.vercel.app';
+      await probe(
+        'selfGenerationsRoute',
+        `${proto}://${host}/api/v1/images/generations`,
+        {
+          method: 'POST',
+          headers: {
+            ...(rawKey ? { authorization: `Bearer ${rawKey}` } : {}),
+            'content-type': 'application/json',
+          },
+          body: '{}', // our own validation error (missing prompt) — proves the user's exact route
+        }
+      );
       return sendJSON(res, 200, {
         ok: true,
         provider: PROVIDER_BASE_URL,
@@ -694,6 +736,7 @@ function handler(req, res) {
         models: MODELS.length,
         minting: KEY_ADMIN_TOKEN && KEY_SIGNING_SECRET ? 'enabled' : 'disabled',
         mediaFreePerDay: MEDIA_FREE_PER_DAY,
+        probes,
       });
     }
     if (route === 'GET /v1/models') {
