@@ -247,6 +247,7 @@ const CHAT_LANE_MODELS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt
 // Provider's live /models catalog (text-output models only), cached 6h —
 // vendor aliases resolve against it so they never point at dead slugs.
 let chatCatalog = null; // { ids: [], at }
+let orFree = null; // { ids: [], at } — OpenRouter free-model candidates
 
 async function liveChatIds() {
   if (chatCatalog && Date.now() - chatCatalog.at < 6 * 60 * 60 * 1000) return chatCatalog.ids;
@@ -270,6 +271,37 @@ async function liveChatIds() {
     chatCatalog = { ids: empty, at: Date.now() };
     return empty;
   }
+}
+
+// OpenRouter FREE-model candidates: $0, no credit purchase required, rate
+// limited by requests/day (not tokens/min) — the escape hatch when every
+// Groq model rejects the input size. Router id first (it picks a fitting
+// free model), then real :free ids from the provider catalog.
+async function liveFreeIds() {
+  const router = 'openrouter/free';
+  const cached = orFree;
+  if (cached && Date.now() - cached.at < 6 * 60 * 60 * 1000) return cached.ids;
+  let ids = [router];
+  try {
+    const r = await fetch(`${PROVIDER_BASE_URL}/models`, {
+      headers: PROVIDER_API_KEY ? { authorization: `Bearer ${PROVIDER_API_KEY}` } : {},
+    });
+    if (r.ok) {
+      const j = await r.json();
+      const free = (Array.isArray(j.data) ? j.data : [])
+        .filter((m) => {
+          if (!m || typeof m.id !== 'string' || m.id.indexOf(':free') === -1) return false;
+          const out = m.output_modalities;
+          return !Array.isArray(out) || out.includes('text');
+        })
+        .map((m) => m.id);
+      ids = [router, ...free.filter((f) => f !== router)].slice(0, 3);
+    }
+  } catch {
+    /* catalog unreachable — the static router id is still worth trying */
+  }
+  orFree = { ids, at: Date.now() };
+  return ids;
 }
 
 async function resolveVendorUpstream(vendor) {
@@ -330,25 +362,35 @@ async function handleChat(req, res) {
     );
   }
 
-  // 429 rotation (chat lane only): Groq's token-per-day caps are per model —
-  // when the resolved model is rate-limited, retry the site's proven chain,
-  // then the rest of the lane's catalog. Non-lane requests keep a single try.
-  const candidates = [upstreamModel];
+  // Limit rotation (chat lane only): Groq's token caps are per model and come
+  // back as 429 (TPD) or 413 (ITPM) — when the resolved model rejects the
+  // request, retry the site's proven chain, then the lane catalog, then
+  // OpenRouter's FREE models (request-count limited, NOT token-limited — the
+  // escape hatch for Codex-sized inputs). Non-lane requests keep a single try.
+  const targets = [{ model: upstreamModel, base: chatBase(), key: chatKey() }];
   if (CHAT_BASE_URL) {
     for (const m of [...CHAT_LANE_MODELS, ...(await liveChatIds())]) {
-      if (m && !candidates.includes(m) && candidates.length < 5) candidates.push(m);
+      if (m && !targets.some((t) => t.model === m) && targets.length < 5) {
+        targets.push({ model: m, base: chatBase(), key: chatKey() });
+      }
+    }
+    for (const m of await liveFreeIds()) {
+      if (!targets.some((t) => t.model === m) && targets.length < 7) {
+        targets.push({ model: m, base: PROVIDER_BASE_URL, key: PROVIDER_API_KEY });
+      }
     }
   }
 
   let up = null;
-  let last429Text = null;
-  for (let i = 0; i < candidates.length; i++) {
-    const attemptPayload = { ...payload, model: candidates[i] };
+  let lastLimit = null; // {status, text} of the last 429/413
+  for (let i = 0; i < targets.length; i++) {
+    const tgt = targets[i];
+    const attemptPayload = { ...payload, model: tgt.model };
     try {
-      up = await fetch(`${chatBase()}/chat/completions`, {
+      up = await fetch(`${tgt.base}/chat/completions`, {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${chatKey()}`,
+          authorization: `Bearer ${tgt.key}`,
           'content-type': 'application/json',
         },
         body: JSON.stringify(attemptPayload),
@@ -356,13 +398,15 @@ async function handleChat(req, res) {
     } catch (e) {
       return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
     }
-    if (up.status !== 429) break;
-    last429Text = await up.text(); // rate-limited — remember it and try the next model
+    if (up.status !== 429 && up.status !== 413) break;
+    lastLimit = { status: up.status, text: await up.text() }; // token-limited — next candidate
     up = null;
   }
   if (!up) {
-    res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(last429Text || '{"error":{"message":"rate limited","code":"rate_limit_exceeded"}}');
+    res.writeHead(lastLimit ? lastLimit.status : 429, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(
+      (lastLimit && lastLimit.text) || '{"error":{"message":"rate limited","code":"rate_limit_exceeded"}}'
+    );
   }
 
   if (!up.ok) {
