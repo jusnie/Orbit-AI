@@ -292,10 +292,14 @@ async function liveFreeIds() {
         .filter((m) => {
           if (!m || typeof m.id !== 'string' || m.id.indexOf(':free') === -1) return false;
           const out = m.output_modalities;
-          return !Array.isArray(out) || out.includes('text');
+          if (Array.isArray(out) && !out.includes('text')) return false;
+          const sp = m.supported_parameters;
+          // Codex always sends tools — skip free models known to reject them
+          return !Array.isArray(sp) || sp.includes('tools');
         })
         .map((m) => m.id);
-      ids = [router, ...free.filter((f) => f !== router)].slice(0, 3);
+      // tool-capable picks first; the auto-router (unknown capability) last
+      ids = [...free.filter((f) => f !== router), router].slice(0, 3);
     }
   } catch {
     /* catalog unreachable — the static router id is still worth trying */
@@ -382,7 +386,7 @@ async function handleChat(req, res) {
   }
 
   let up = null;
-  let lastLimit = null; // {status, text} of the last 429/413
+  let lastLimit = null; // {status, text} of the last rejection (429/413 limit, or skipped target)
   // Per-model output caps ("max_tokens must be less than or equal to 4096")
   // come back as 400 — parse the cap from the message and retry with it
   // instead of failing the request.
@@ -409,15 +413,25 @@ async function handleChat(req, res) {
     } catch (e) {
       return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
     }
-    if (up.status === 400 && capRetries < 2) {
+    if (up.status === 400) {
       const text = await up.text();
       const m = /less than or equal to `?(\d+)`?/i.exec(text);
       const n = m ? Number(m[1]) : NaN;
-      if (Number.isFinite(n) && n > 0 && (outCap === undefined || n < outCap)) {
+      if (capRetries < 2 && Number.isFinite(n) && n > 0 && (outCap === undefined || n < outCap)) {
         outCap = n;
         capRetries++;
         up = null;
         i--; // retry the SAME target with the model's real cap
+        continue;
+      }
+      // Codex always attaches a `tools` schema; a model that rejects it is the
+      // wrong TARGET, not a malformed request — rotate to the next candidate.
+      if (
+        Array.isArray(payload.tools) && payload.tools.length &&
+        /tool calling|does not support (function calling|tools)|`tools` (?:are )?not supported/i.test(text)
+      ) {
+        lastLimit = { status: 400, text };
+        up = null;
         continue;
       }
       res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
