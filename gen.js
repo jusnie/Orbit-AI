@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  console.log('[orbit] gen.js v13 active — routed chat via Orbit gateway');
+  console.log('[orbit] gen.js v14 active — routed chat + trimmed history');
 
   var LS_KEY = 'orbit_user_key';
   var LS_BASE = 'orbit_api_base';
@@ -529,6 +529,22 @@
     return s === 'orbitai' ? 'orbitai-default' : s;
   }
 
+  /** Oldest-first trim so the payload stays under Groq's free ITPM (7k
+   *  tokens ≈ 28k chars): keep the most recent turns, never drop the
+   *  current message, and don't start the list on an orphaned reply. */
+  function trimmedHistory() {
+    var h = chatHistory.slice();
+    var budget = 16000; // chars ≈ 4k tokens — comfortable margin under 7k ITPM
+    var size = function (a) {
+      var n = 0;
+      for (var i = 0; i < a.length; i++) n += String(a[i].content || '').length;
+      return n;
+    };
+    while (h.length > 1 && size(h) > budget) h.shift();
+    if (h.length > 1 && h[0].role !== 'user') h.shift(); // orphaned assistant turn
+    return h;
+  }
+
   function runChat(text, resume) {
     if (busy) return;
     if (!key()) {
@@ -559,7 +575,7 @@
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key() },
       body: JSON.stringify({
         model: 'orbit/' + slugifySiteModel(siteModel),
-        messages: chatHistory.slice(),
+        messages: trimmedHistory(),
       }),
     })
       .then(function (r) {
