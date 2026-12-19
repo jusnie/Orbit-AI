@@ -383,9 +383,20 @@ async function handleChat(req, res) {
 
   let up = null;
   let lastLimit = null; // {status, text} of the last 429/413
+  // Per-model output caps ("max_tokens must be less than or equal to 4096")
+  // come back as 400 — parse the cap from the message and retry with it
+  // instead of failing the request.
+  let outCap = typeof payload.max_tokens === 'number' ? payload.max_tokens : undefined;
+  let capRetries = 0;
   for (let i = 0; i < targets.length; i++) {
     const tgt = targets[i];
     const attemptPayload = { ...payload, model: tgt.model };
+    if (outCap !== undefined) {
+      attemptPayload.max_tokens = outCap;
+      if (typeof attemptPayload.max_completion_tokens === 'number') {
+        attemptPayload.max_completion_tokens = Math.min(attemptPayload.max_completion_tokens, outCap);
+      }
+    }
     try {
       up = await fetch(`${tgt.base}/chat/completions`, {
         method: 'POST',
@@ -397,6 +408,20 @@ async function handleChat(req, res) {
       });
     } catch (e) {
       return apiError(res, 502, `Upstream provider unreachable: ${e.message}`, 'server_error');
+    }
+    if (up.status === 400 && capRetries < 2) {
+      const text = await up.text();
+      const m = /less than or equal to `?(\d+)`?/i.exec(text);
+      const n = m ? Number(m[1]) : NaN;
+      if (Number.isFinite(n) && n > 0 && (outCap === undefined || n < outCap)) {
+        outCap = n;
+        capRetries++;
+        up = null;
+        i--; // retry the SAME target with the model's real cap
+        continue;
+      }
+      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(text); // genuine validation error — surface it
     }
     if (up.status !== 429 && up.status !== 413) break;
     lastLimit = { status: up.status, text: await up.text() }; // token-limited — next candidate
@@ -944,6 +969,7 @@ function handler(req, res) {
         chatBase: CHAT_BASE_URL || null,
         chatKey: CHAT_BASE_URL ? (CHAT_API_KEY ? 'set' : 'missing') : 'off',
         chatMaxTokens: CHAT_MAX_TOKENS,
+        chatFree: CHAT_BASE_URL ? await liveFreeIds() : null, // escape-hatch candidates (proves ladder end)
         models: MODELS.length,
         minting: KEY_ADMIN_TOKEN && KEY_SIGNING_SECRET ? 'enabled' : 'disabled',
         mediaFreePerDay: MEDIA_FREE_PER_DAY,
