@@ -424,11 +424,12 @@ async function handleChat(req, res) {
         i--; // retry the SAME target with the model's real cap
         continue;
       }
-      // Codex always attaches a `tools` schema; a model that rejects it is the
-      // wrong TARGET, not a malformed request — rotate to the next candidate.
+      // Codex always attaches a `tools` schema; a model that rejects it (no
+      // tool support, or a per-request tool-count cap) is the wrong TARGET,
+      // not a malformed request — rotate to the next candidate.
       if (
         Array.isArray(payload.tools) && payload.tools.length &&
-        /tool calling|does not support (function calling|tools)|`tools` (?:are )?not supported/i.test(text)
+        /tool calling|does not support (function calling|tools)|`tools` (?:are )?not supported|at most \d+ tools|too many tools/i.test(text)
       ) {
         lastLimit = { status: 400, text };
         up = null;
