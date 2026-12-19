@@ -395,19 +395,19 @@ async function handleChat(req, res) {
   for (let i = 0; i < targets.length; i++) {
     const tgt = targets[i];
     const attemptPayload = { ...payload, model: tgt.model };
-    // Groq's strict validator rejects non-standard assistant fields that
-    // Codex echoes back in its history (reasoning_content etc.) — strip them
-    // for lane targets only; OpenRouter tolerates (and may use) them.
+    // Groq's strict validator rejects unknown message properties, and the
+    // history legitimately carries extras from other legs of the ladder
+    // (reasoning_content from reasoning models, reasoning_details from
+    // OpenRouter relays). Whitelist the OpenAI chat fields for lane targets
+    // only — OpenRouter fallback targets get the payload untouched.
     if (CHAT_BASE_URL && tgt.base === CHAT_BASE_URL && Array.isArray(attemptPayload.messages)) {
       attemptPayload.messages = attemptPayload.messages.map((m) => {
-        if (!m || typeof m !== 'object' || !('reasoning_content' in m || 'reasoning' in m || 'refusal' in m)) {
-          return m;
+        if (!m || typeof m !== 'object' || Array.isArray(m)) return m;
+        const keep = {};
+        for (const k of ['role', 'content', 'name', 'tool_call_id', 'tool_calls', 'function_call']) {
+          if (k in m) keep[k] = m[k];
         }
-        const c = { ...m };
-        delete c.reasoning_content;
-        delete c.reasoning;
-        delete c.refusal;
-        return c;
+        return keep;
       });
     }
     if (outCap !== undefined) {
